@@ -1,42 +1,60 @@
+# ==============================================================================
+# Faster-LIO 配置文件：Livox MID360（无人机机载，已打开高频里程计 + iVox 容量封顶）
+# ==============================================================================
+
 common:
-    lid_topic: "/livox/lidar"
-    imu_topic: "/livox/imu"
-    time_sync_en: false # ONLY turn on when external time synchronization is really not possible
+    lid_topic: "/livox/lidar"       # LiDAR 点云话题
+    imu_topic: "/livox/imu"         # IMU 话题（MID360 内置 IMU，约 200 Hz）
+    time_sync_en: false             # 是否启用软件时间同步。ROS 时间同步不正常时才打开；
+                                    # 绝大多数场景保持 false，交给硬件/驱动做时间戳对齐
 
+# ------------------------------ 预处理 ------------------------------
 preprocess:
-    lidar_type: 1 # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR,
-    scan_line: 4
-    blind: 0.5
+    lidar_type: 1   # 点云类型：1=Livox 官方 CustomMsg（推荐）；2=Velodyne；
+                    # 3=Ouster；4=Hesai Pandar XT32；5=Robosense；6=Livox PointCloud2
+    scan_line: 4    # 线数/层数。MID360 为非重复扫描，此值对 Livox 处理影响较小，保持默认即可
+    blind: 0.5      # 盲区距离 (m)，小于此距离的点会被过滤。机载务必 ≥ 机身最大半径，
+                    # 否则机臂/螺旋桨反射点会污染地图（本仓库已修复上游 blind 不生效的 bug）
 
+# ------------------------------ 建图 / IMU 噪声 ------------------------------
 mapping:
-    acc_cov: 0.1
-    gyr_cov: 0.1
-    b_acc_cov: 0.0001
-    b_gyr_cov: 0.0001
-    fov_degree: 360
-    det_range: 100.0
-    extrinsic_est_en: false # true: enable the online estimation of IMU-LiDAR extrinsic
-    extrinsic_T: [-0.011, -0.02329, 0.04412]
-    extrinsic_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    acc_cov: 0.1          # 加速度计测量噪声方差（越大越相信 LiDAR，越小越相信 IMU）
+    gyr_cov: 0.1          # 陀螺仪测量噪声方差
+    b_acc_cov: 0.0001     # 加速度计零偏随机游走方差
+    b_gyr_cov: 0.0001     # 陀螺仪零偏随机游走方差
+    fov_degree: 360       # LiDAR 视场角（度）。MID360 水平 360°
+    det_range: 100.0      # 建图有效检测距离 (m)。超过此距离的点不参与 iEKF 观测
+    extrinsic_est_en: false               # 是否在线估计 LiDAR-IMU 外参。外参已静态标定好则关闭（更稳）
+    extrinsic_T: [-0.011, -0.02329, 0.04412]  # IMU 坐标系下 LiDAR 的平移 (m)，MID360 官方值
+    extrinsic_R: [1, 0, 0,                   # IMU → LiDAR 的旋转矩阵（行主序 3x3）
+                  0, 1, 0,
+                  0, 0, 1]
 
+# ------------------------------ ROS 发布 ------------------------------
 publish:
-    path_publish_en: true
-    scan_publish_en: true # false: close all the point cloud output
-    dense_publish_en: false # false: low down the points number in a global-frame point clouds scan.
-    scan_bodyframe_pub_en: false # true: output the point cloud scans in IMU-body-frame
+    path_publish_en: true         # 是否发布累计轨迹 /path（仅可视化用）
+    scan_publish_en: true         # 是否发布配准后的点云（false 关闭所有点云输出，最省 CPU）
+    dense_publish_en: false       # false：发布降采样后的稀疏点云（推荐机载）；true：发布稠密点云
+    scan_bodyframe_pub_en: false  # 是否额外发布 IMU body 系下的点云（调试用）
+    odom_imu_pub_en: true         # 【本仓库新增】是否开启 IMU 速率（≈200 Hz）高频里程计
+    odom_imu_topic: "/Odometry_imu"  # 【本仓库新增】高频里程计话题名。原 /Odometry（20 Hz）保持不变
 
+# ------------------------------ 离线 PCD 保存 ------------------------------
 pcd_save:
-    pcd_save_en: true
-    interval:
-        -1 # how many LiDAR frames saved in each pcd file;
-        # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
-feature_extract_enable: false
-point_filter_num: 1
-max_iteration: 3
-filter_size_surf: 0.1
-filter_size_map: 0.3 # 暂时未用到，代码中为0， 即倾向于将降采样后的scan中的所有点加入map
-cube_side_length: 1000
+    pcd_save_en: true   # 是否把配准点云累积存成 PCD。机载务必设 false，否则内存会持续膨胀
+    interval: -1        # 每个 PCD 文件存多少帧：-1 = 所有帧存进一个文件（长跑会 OOM，仅离线用）
 
-ivox_grid_resolution: 0.1 # default=0.2
-ivox_nearby_type: 18 # 6, 18, 26
-esti_plane_threshold: 0.1 # default=0.1
+# ------------------------------ 点云降采样 / ICP 迭代 ------------------------------
+feature_extract_enable: false   # 是否做特征点提取。Faster-LIO 直接用原始点做点面 ICP，保持 false
+point_filter_num: 1             # 点级降采样步长。1=保留全部，N=每 N 个点取 1 个（机载算力紧张可调 2~3）
+max_iteration: 3                # iEKF 迭代次数上限。值越大越准但越慢，3 在 MID360 上通常够用
+filter_size_surf: 0.1           # 单帧 scan 的体素降采样尺寸 (m)，越小越准越慢
+filter_size_map: 0.3            # 暂时未用到，代码里实际按 0 处理，即降采样后 scan 的所有点都尝试加入地图
+cube_side_length: 1000          # 全局立方体地图边长 (m)（iVox 里实际由容量/分辨率封顶，此值基本不起作用）
+
+# ------------------------------ iVox 局部地图 ------------------------------
+ivox_grid_resolution: 0.1   # iVox 体素分辨率 (m)。越小配准越准但体素数越多，内存/CPU 消耗同步上升
+ivox_nearby_type: 18        # iVox 近邻搜索范围：6 / 18 / 26（对应 6/18/26 邻域）。18 为精度与速度的折中
+ivox_capacity: 100000       # 【本仓库新增】iVox 最大体素数上限（LRU 淘汰）。默认上游为 1000000，
+                            # 机载（内存有限、长时飞行）强烈建议封顶 5w~10w，防 OOM
+esti_plane_threshold: 0.1   # 平面拟合阈值（点到平面距离最大允许值）。越小平面越严格，越大越宽松

@@ -66,6 +66,8 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     nh.param<bool>("publish/scan_effect_pub_en", scan_effect_pub_en_, false);
     nh.param<std::string>("publish/tf_imu_frame", tf_imu_frame_, "body");
     nh.param<std::string>("publish/tf_world_frame", tf_world_frame_, "camera_init");
+    nh.param<bool>("publish/odom_imu_pub_en", odom_imu_pub_en_, false);
+    nh.param<std::string>("publish/odom_imu_topic", odom_imu_topic_, std::string("/Odometry_imu"));
 
     nh.param<int>("max_iteration", options::NUM_MAX_ITERATIONS, 4);
     nh.param<float>("esti_plane_threshold", options::ESTI_PLANE_THRESHOLD, 0.1);
@@ -94,6 +96,11 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
 
     nh.param<float>("ivox_grid_resolution", ivox_options_.resolution_, 0.2);
     nh.param<int>("ivox_nearby_type", ivox_nearby_type, 18);
+    int ivox_capacity = static_cast<int>(ivox_options_.capacity_);
+    nh.param<int>("ivox_capacity", ivox_capacity, ivox_capacity);
+    if (ivox_capacity > 0) {
+        ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
+    }
 
     LOG(INFO) << "lidar_type " << lidar_type;
     if (lidar_type == 1) {
@@ -165,6 +172,12 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         scan_effect_pub_en_ = yaml["publish"]["scan_effect_pub_en"].as<bool>();
         tf_imu_frame_ = yaml["publish"]["tf_imu_frame"].as<std::string>("body");
         tf_world_frame_ = yaml["publish"]["tf_world_frame"].as<std::string>("camera_init");
+        if (yaml["publish"]["odom_imu_pub_en"]) {
+            odom_imu_pub_en_ = yaml["publish"]["odom_imu_pub_en"].as<bool>();
+        }
+        if (yaml["publish"]["odom_imu_topic"]) {
+            odom_imu_topic_ = yaml["publish"]["odom_imu_topic"].as<std::string>();
+        }
         path_save_en_ = yaml["path_save_en"].as<bool>();
 
         options::NUM_MAX_ITERATIONS = yaml["max_iteration"].as<int>();
@@ -193,6 +206,12 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
 
         ivox_options_.resolution_ = yaml["ivox_grid_resolution"].as<float>();
         ivox_nearby_type = yaml["ivox_nearby_type"].as<int>();
+        if (yaml["ivox_capacity"]) {
+            const int ivox_capacity = yaml["ivox_capacity"].as<int>();
+            if (ivox_capacity > 0) {
+                ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
+            }
+        }
     } catch (...) {
         LOG(ERROR) << "bad conversion";
         return false;
@@ -276,6 +295,10 @@ void LaserMapping::SubAndPubToROS(ros::NodeHandle &nh) {
     pub_laser_cloud_effect_world_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered_effect_world", 100000);
     pub_odom_aft_mapped_ = nh.advertise<nav_msgs::Odometry>("/Odometry", 100000);
     pub_path_ = nh.advertise<nav_msgs::Path>("/path", 100000);
+    if (odom_imu_pub_en_) {
+        pub_odom_imu_ = nh.advertise<nav_msgs::Odometry>(odom_imu_topic_, 2000);
+        LOG(INFO) << "High-freq IMU odometry enabled, topic: " << odom_imu_topic_;
+    }
 }
 
 LaserMapping::LaserMapping() {
@@ -339,6 +362,20 @@ void LaserMapping::Run() {
             state_point_ = kf_.get_x();
             euler_cur_ = SO3ToEuler(state_point_.rot);
             pos_lidar_ = state_point_.pos + state_point_.rot * state_point_.offset_T_L_I;
+
+            // re-anchor the high-freq mirror state from the just-corrected EKF state
+            if (odom_imu_pub_en_ && flg_EKF_inited_) {
+                std::lock_guard<std::mutex> lk(fast_state_mtx_);
+                fast_state_.pos = state_point_.pos;
+                fast_state_.rot = Eigen::Quaterniond(state_point_.rot.matrix()).normalized();
+                fast_state_.vel = state_point_.vel;
+                fast_state_.bg = state_point_.bg;
+                fast_state_.ba = state_point_.ba;
+                fast_state_.grav = Eigen::Vector3d(state_point_.grav[0], state_point_.grav[1], state_point_.grav[2]);
+                fast_state_.time = lidar_end_time_;
+                fast_state_.valid = true;
+                last_imu_integrate_time_ = lidar_end_time_;
+            }
         },
         "IEKF Solve and Update");
 
@@ -452,6 +489,10 @@ void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
     last_timestamp_imu_ = timestamp;
     imu_buffer_.emplace_back(msg);
     mtx_buffer_.unlock();
+
+    if (odom_imu_pub_en_) {
+        IntegrateImuAndPublish(msg);
+    }
 }
 
 bool LaserMapping::SyncPackages() {
@@ -728,6 +769,75 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
     q.setZ(odom_aft_mapped_.pose.pose.orientation.z);
     transform.setRotation(q);
     br.sendTransform(tf::StampedTransform(transform, odom_aft_mapped_.header.stamp, tf_world_frame_, tf_imu_frame_));
+}
+
+void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg) {
+    std::lock_guard<std::mutex> lk(fast_state_mtx_);
+    if (!fast_state_.valid || p_imu_ == nullptr || !p_imu_->IMUInited()) {
+        return;
+    }
+
+    const double t = msg->header.stamp.toSec();
+    if (last_imu_integrate_time_ < 0) {
+        last_imu_integrate_time_ = t;
+        return;
+    }
+    const double dt = t - last_imu_integrate_time_;
+    if (dt <= 0.0 || dt > 0.1) {
+        last_imu_integrate_time_ = t;
+        return;
+    }
+
+    const double mean_acc_norm = p_imu_->GetMeanAcc().norm();
+    if (mean_acc_norm < 1e-6) {
+        return;
+    }
+    const double acc_scale = common::G_m_s2 / mean_acc_norm;
+
+    Eigen::Vector3d acc_raw(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+    Eigen::Vector3d gyr_raw(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
+    acc_raw *= acc_scale;
+
+    const Eigen::Vector3d acc_body = acc_raw - fast_state_.ba;
+    const Eigen::Vector3d omega = gyr_raw - fast_state_.bg;
+
+    const Eigen::Vector3d dtheta = omega * dt;
+    Eigen::Quaterniond dq;
+    const double ang = dtheta.norm();
+    if (ang > 1e-12) {
+        dq = Eigen::Quaterniond(Eigen::AngleAxisd(ang, dtheta / ang));
+    } else {
+        dq = Eigen::Quaterniond(1.0, 0.5 * dtheta.x(), 0.5 * dtheta.y(), 0.5 * dtheta.z());
+    }
+
+    const Eigen::Vector3d acc_world = fast_state_.rot * acc_body + fast_state_.grav;
+
+    fast_state_.pos += fast_state_.vel * dt + 0.5 * acc_world * dt * dt;
+    fast_state_.vel += acc_world * dt;
+    fast_state_.rot = (fast_state_.rot * dq).normalized();
+    fast_state_.time = t;
+    last_imu_integrate_time_ = t;
+
+    PublishOdometryIMU(msg->header.stamp);
+}
+
+void LaserMapping::PublishOdometryIMU(const ros::Time &stamp) {
+    odom_imu_msg_.header.frame_id = tf_world_frame_;
+    odom_imu_msg_.child_frame_id = tf_imu_frame_;
+    odom_imu_msg_.header.stamp = stamp;
+    odom_imu_msg_.pose.pose.position.x = fast_state_.pos.x();
+    odom_imu_msg_.pose.pose.position.y = fast_state_.pos.y();
+    odom_imu_msg_.pose.pose.position.z = fast_state_.pos.z();
+    odom_imu_msg_.pose.pose.orientation.w = fast_state_.rot.w();
+    odom_imu_msg_.pose.pose.orientation.x = fast_state_.rot.x();
+    odom_imu_msg_.pose.pose.orientation.y = fast_state_.rot.y();
+    odom_imu_msg_.pose.pose.orientation.z = fast_state_.rot.z();
+    odom_imu_msg_.twist.twist.linear.x = fast_state_.vel.x();
+    odom_imu_msg_.twist.twist.linear.y = fast_state_.vel.y();
+    odom_imu_msg_.twist.twist.linear.z = fast_state_.vel.z();
+    if (pub_odom_imu_) {
+        pub_odom_imu_.publish(odom_imu_msg_);
+    }
 }
 
 void LaserMapping::PublishFrameWorld() {

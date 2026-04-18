@@ -73,6 +73,9 @@ class LaserMapping {
 
     void MapIncremental();
 
+    void IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg);
+    void PublishOdometryIMU(const ros::Time &stamp);
+
     void SubAndPubToROS(ros::NodeHandle &nh);
 
     bool LoadParams(ros::NodeHandle &nh);
@@ -171,6 +174,28 @@ class LaserMapping {
     PointCloudType::Ptr pcl_wait_save_{new PointCloudType()};  // debug save
     nav_msgs::Path path_;
     geometry_msgs::PoseStamped msg_body_pose_;
+
+    /////////////////////////  high-freq IMU odometry (scheme A) /////////////////////////////////
+    struct FastOdomState {
+        Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+        Eigen::Quaterniond rot = Eigen::Quaterniond::Identity();
+        Eigen::Vector3d vel = Eigen::Vector3d::Zero();
+        Eigen::Vector3d bg = Eigen::Vector3d::Zero();
+        Eigen::Vector3d ba = Eigen::Vector3d::Zero();
+        Eigen::Vector3d grav = Eigen::Vector3d::Zero();
+        double time = -1.0;
+        bool valid = false;
+    };
+
+    FastOdomState fast_state_;
+    std::mutex fast_state_mtx_;
+    double last_imu_integrate_time_ = -1.0;
+
+    bool odom_imu_pub_en_ = false;
+    std::string odom_imu_topic_ = "/Odometry_imu";
+
+    ros::Publisher pub_odom_imu_;
+    nav_msgs::Odometry odom_imu_msg_;
 };
 
 }  // namespace faster_lio

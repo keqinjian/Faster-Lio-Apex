@@ -37,6 +37,9 @@ class ImuProcess {
     void Process(const common::MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state,
                  PointCloudType::Ptr pcl_un_);
 
+    const common::V3D &GetMeanAcc() const { return mean_acc_; }
+    bool IMUInited() const { return !imu_need_init_; }
+
     std::ofstream fout_imu_;
     Eigen::Matrix<double, 12, 12> Q_;
     common::V3D cov_acc_;

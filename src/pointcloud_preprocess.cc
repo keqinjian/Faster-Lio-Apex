@@ -1,6 +1,7 @@
 #include "pointcloud_preprocess.h"
 
 #include <glog/logging.h>
+#include <cmath>
 #include <execution>
 
 namespace faster_lio {
@@ -47,6 +48,11 @@ void PointCloudPreprocess::AviaHandler(const livox_ros_driver::CustomMsg::ConstP
     cloud_full_.clear();
     int plsize = msg->point_num;
 
+    // guard against empty / single-point frames (prevents size_t underflow on `plsize - 1`)
+    if (plsize < 2) {
+        return;
+    }
+
     cloud_out_.reserve(plsize);
     cloud_full_.resize(plsize);
 
@@ -68,12 +74,18 @@ void PointCloudPreprocess::AviaHandler(const livox_ros_driver::CustomMsg::ConstP
                 // use curvature as time of each laser points, curvature unit: ms
                 // unit of offset_time: nanosecond
 
-                if ((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
-                    (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
-                    (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7) &&
-                        (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
-                             cloud_full_[i].z * cloud_full_[i].z >
-                         (blind_ * blind_))) {
+                // NOTE: read the "previous point" from the fully-initialized input msg, NOT from
+                // the in-place cloud_full_[i-1] which is written concurrently by another lane
+                // under par_unseq. Also group the OR terms properly so `blind_` is actually
+                // enforced instead of being short-circuited by the && precedence bug.
+                const float dx = msg->points[i].x - msg->points[i - 1].x;
+                const float dy = msg->points[i].y - msg->points[i - 1].y;
+                const float dz = msg->points[i].z - msg->points[i - 1].z;
+                const float range_sq = cloud_full_[i].x * cloud_full_[i].x +
+                                       cloud_full_[i].y * cloud_full_[i].y +
+                                       cloud_full_[i].z * cloud_full_[i].z;
+                if (((std::abs(dx) > 1e-7f) || (std::abs(dy) > 1e-7f) || (std::abs(dz) > 1e-7f)) &&
+                    (range_sq > static_cast<float>(blind_ * blind_))) {
                     is_valid_pt[i] = true;
                 }
             }
@@ -284,6 +296,12 @@ void PointCloudPreprocess::LivoxHandler(const sensor_msgs::PointCloud2::ConstPtr
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
 
+    // guard against empty / single-point frames (prevents size_t underflow on `plsize - 1`
+    // and an out-of-bounds read on `pl_orig.points[0]` for the timebase)
+    if (plsize < 2) {
+        return;
+    }
+
     cloud_out_.reserve(plsize);
     cloud_full_.resize(plsize);
 
@@ -308,12 +326,17 @@ void PointCloudPreprocess::LivoxHandler(const sensor_msgs::PointCloud2::ConstPtr
                 // use curvature as time of each laser points, curvature unit: ms
                 // unit of offset_time: nanosecond
 
-                if ((abs(cloud_full_[i].x - cloud_full_[i - 1].x) > 1e-7) ||
-                    (abs(cloud_full_[i].y - cloud_full_[i - 1].y) > 1e-7) ||
-                    (abs(cloud_full_[i].z - cloud_full_[i - 1].z) > 1e-7) &&
-                        (cloud_full_[i].x * cloud_full_[i].x + cloud_full_[i].y * cloud_full_[i].y +
-                             cloud_full_[i].z * cloud_full_[i].z >
-                         (blind_ * blind_))) {
+                // See AviaHandler: read the neighbor from the fully-initialized input (pl_orig)
+                // rather than from the concurrently-written cloud_full_, and parenthesize the
+                // condition so that `blind_` is actually enforced.
+                const float dx = pl_orig.points[i].x - pl_orig.points[i - 1].x;
+                const float dy = pl_orig.points[i].y - pl_orig.points[i - 1].y;
+                const float dz = pl_orig.points[i].z - pl_orig.points[i - 1].z;
+                const float range_sq = cloud_full_[i].x * cloud_full_[i].x +
+                                       cloud_full_[i].y * cloud_full_[i].y +
+                                       cloud_full_[i].z * cloud_full_[i].z;
+                if (((std::abs(dx) > 1e-7f) || (std::abs(dy) > 1e-7f) || (std::abs(dz) > 1e-7f)) &&
+                    (range_sq > static_cast<float>(blind_ * blind_))) {
                     is_valid_pt[i] = true;
                 }
             }
