@@ -1,7 +1,7 @@
 #include "pointcloud_preprocess.h"
 
 #include <glog/logging.h>
-#include <cmath>
+#include <cmath>  // APEX：Avia/Livox 盲区判断使用 std::abs(float)
 #include <execution>
 
 namespace faster_lio {
@@ -48,7 +48,7 @@ void PointCloudPreprocess::AviaHandler(const livox_ros_driver::CustomMsg::ConstP
     cloud_full_.clear();
     int plsize = msg->point_num;
 
-    // guard against empty / single-point frames (prevents size_t underflow on `plsize - 1`)
+    // APEX 修复：点数为 0 或 1 时 plsize-1 无符号下溢、且并行循环会越界，直接丢弃本帧
     if (plsize < 2) {
         return;
     }
@@ -71,13 +71,9 @@ void PointCloudPreprocess::AviaHandler(const livox_ros_driver::CustomMsg::ConstP
                 cloud_full_[i].z = msg->points[i].z;
                 cloud_full_[i].intensity = msg->points[i].reflectivity;
                 cloud_full_[i].curvature = static_cast<float>(msg->points[i].offset_time) / static_cast<float>(1000000);
-                // use curvature as time of each laser points, curvature unit: ms
-                // unit of offset_time: nanosecond
-
-                // NOTE: read the "previous point" from the fully-initialized input msg, NOT from
-                // the in-place cloud_full_[i-1] which is written concurrently by another lane
-                // under par_unseq. Also group the OR terms properly so `blind_` is actually
-                // enforced instead of being short-circuited by the && precedence bug.
+                // curvature 存点时间（ms）；offset_time 为纳秒
+                // APEX：邻点差分须读原始 msg->points[i-1]，禁止读 cloud_full_[i-1]（par_unseq 并行写序未定，会竞态/脏读）
+                // APEX：blind 条件须加括号，修复原版 (A||B||C&&D) 被解析成 (A||B||(C&&D)) 导致 blind 常失效
                 const float dx = msg->points[i].x - msg->points[i - 1].x;
                 const float dy = msg->points[i].y - msg->points[i - 1].y;
                 const float dz = msg->points[i].z - msg->points[i - 1].z;
@@ -296,8 +292,7 @@ void PointCloudPreprocess::LivoxHandler(const sensor_msgs::PointCloud2::ConstPtr
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
 
-    // guard against empty / single-point frames (prevents size_t underflow on `plsize - 1`
-    // and an out-of-bounds read on `pl_orig.points[0]` for the timebase)
+    // APEX 修复：同 AviaHandler，避免 plsize-1 下溢及对 pl_orig.points[0] 的不安全访问
     if (plsize < 2) {
         return;
     }
@@ -323,12 +318,8 @@ void PointCloudPreprocess::LivoxHandler(const sensor_msgs::PointCloud2::ConstPtr
                 cloud_full_[i].intensity = pl_orig.points[i].intensity;
                 cloud_full_[i].curvature =
                     static_cast<float>(pl_orig.points[i].timestamp - timebase) / static_cast<float>(1000000);
-                // use curvature as time of each laser points, curvature unit: ms
-                // unit of offset_time: nanosecond
-
-                // See AviaHandler: read the neighbor from the fully-initialized input (pl_orig)
-                // rather than from the concurrently-written cloud_full_, and parenthesize the
-                // condition so that `blind_` is actually enforced.
+                // curvature 为相对 timebase 的时间（ms）
+                // APEX：邻点与 blind 逻辑同 AviaHandler（读 pl_orig、括号分组）
                 const float dx = pl_orig.points[i].x - pl_orig.points[i - 1].x;
                 const float dy = pl_orig.points[i].y - pl_orig.points[i - 1].y;
                 const float dz = pl_orig.points[i].z - pl_orig.points[i - 1].z;

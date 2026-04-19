@@ -66,6 +66,7 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     nh.param<bool>("publish/scan_effect_pub_en", scan_effect_pub_en_, false);
     nh.param<std::string>("publish/tf_imu_frame", tf_imu_frame_, "body");
     nh.param<std::string>("publish/tf_world_frame", tf_world_frame_, "camera_init");
+    // APEX：是否发布 IMU 速率高频里程计；话题名见 odom_imu_topic（默认 /Odometry_imu，与 /Odometry 并存）
     nh.param<bool>("publish/odom_imu_pub_en", odom_imu_pub_en_, false);
     nh.param<std::string>("publish/odom_imu_topic", odom_imu_topic_, std::string("/Odometry_imu"));
 
@@ -96,11 +97,23 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
 
     nh.param<float>("ivox_grid_resolution", ivox_options_.resolution_, 0.2);
     nh.param<int>("ivox_nearby_type", ivox_nearby_type, 18);
+    // APEX：iVox 体素 LRU 上限（机载长时可显式调小防 OOM）；未配置则沿用 ivox 库默认 1e6
     int ivox_capacity = static_cast<int>(ivox_options_.capacity_);
     nh.param<int>("ivox_capacity", ivox_capacity, ivox_capacity);
     if (ivox_capacity > 0) {
         ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
     }
+
+    // APEX：发散检测开关与阈值；默认关闭以保持向后兼容
+    nh.param<bool>("divergence/enable", divergence_check_en_, false);
+    std::string divergence_action_str;
+    nh.param<std::string>("divergence/action", divergence_action_str, std::string("warn"));
+    divergence_action_ =
+        (divergence_action_str == "stop_pub") ? DivergenceAction::kStopPub : DivergenceAction::kWarn;
+    nh.param<double>("divergence/vel_max", div_vel_max_, 30.0);
+    nh.param<double>("divergence/pos_cov_max", div_pos_cov_max_, 1.0);
+    nh.param<int>("divergence/min_eff_pts", div_min_eff_pts_, 50);
+    nh.param<int>("divergence/min_eff_consecutive", div_min_eff_consecutive_, 10);
 
     LOG(INFO) << "lidar_type " << lidar_type;
     if (lidar_type == 1) {
@@ -172,6 +185,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         scan_effect_pub_en_ = yaml["publish"]["scan_effect_pub_en"].as<bool>();
         tf_imu_frame_ = yaml["publish"]["tf_imu_frame"].as<std::string>("body");
         tf_world_frame_ = yaml["publish"]["tf_world_frame"].as<std::string>("camera_init");
+        // APEX：YAML 中可选；缺省则保持构造函数/上次 LoadParams 的默认值
         if (yaml["publish"]["odom_imu_pub_en"]) {
             odom_imu_pub_en_ = yaml["publish"]["odom_imu_pub_en"].as<bool>();
         }
@@ -204,8 +218,24 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         extrinT_ = yaml["mapping"]["extrinsic_T"].as<std::vector<double>>();
         extrinR_ = yaml["mapping"]["extrinsic_R"].as<std::vector<double>>();
 
+        // APEX：发散检测段，YAML 无此键时沿用 LoadParams / 构造函数默认值
+        if (yaml["divergence"]) {
+            const auto &div = yaml["divergence"];
+            if (div["enable"]) divergence_check_en_ = div["enable"].as<bool>();
+            if (div["action"]) {
+                const std::string a = div["action"].as<std::string>();
+                divergence_action_ =
+                    (a == "stop_pub") ? DivergenceAction::kStopPub : DivergenceAction::kWarn;
+            }
+            if (div["vel_max"]) div_vel_max_ = div["vel_max"].as<double>();
+            if (div["pos_cov_max"]) div_pos_cov_max_ = div["pos_cov_max"].as<double>();
+            if (div["min_eff_pts"]) div_min_eff_pts_ = div["min_eff_pts"].as<int>();
+            if (div["min_eff_consecutive"]) div_min_eff_consecutive_ = div["min_eff_consecutive"].as<int>();
+        }
+
         ivox_options_.resolution_ = yaml["ivox_grid_resolution"].as<float>();
         ivox_nearby_type = yaml["ivox_nearby_type"].as<int>();
+        // APEX：根键 ivox_capacity，与 ROS 参数 ivox_capacity 语义一致
         if (yaml["ivox_capacity"]) {
             const int ivox_capacity = yaml["ivox_capacity"].as<int>();
             if (ivox_capacity > 0) {
@@ -295,6 +325,7 @@ void LaserMapping::SubAndPubToROS(ros::NodeHandle &nh) {
     pub_laser_cloud_effect_world_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered_effect_world", 100000);
     pub_odom_aft_mapped_ = nh.advertise<nav_msgs::Odometry>("/Odometry", 100000);
     pub_path_ = nh.advertise<nav_msgs::Path>("/path", 100000);
+    // APEX：仅当 odom_imu_pub_en 为真时注册发布器，避免无效话题与下游误订阅
     if (odom_imu_pub_en_) {
         pub_odom_imu_ = nh.advertise<nav_msgs::Odometry>(odom_imu_topic_, 2000);
         LOG(INFO) << "High-freq IMU odometry enabled, topic: " << odom_imu_topic_;
@@ -363,8 +394,15 @@ void LaserMapping::Run() {
             euler_cur_ = SO3ToEuler(state_point_.rot);
             pos_lidar_ = state_point_.pos + state_point_.rot * state_point_.offset_T_L_I;
 
-            // re-anchor the high-freq mirror state from the just-corrected EKF state
-            if (odom_imu_pub_en_ && flg_EKF_inited_) {
+            // APEX：在 anchor 之前先做发散检测；一旦 diverged_ 置位永不自动清除（飞行安全）
+            // 已发散且动作为 stop_pub 时，跳过 fast_state_ anchor，确保高频里程计也停止外推
+            CheckAndUpdateDivergence();
+
+            // APEX：本帧 LiDAR iEKF 更新后，用当前 EKF 状态重置高频镜像；帧间漂移由此截断
+            // flg_EKF_inited_ 与原版一致（INIT_TIME 后），避免初始化未完成时外推发散
+            // 已发散且选择 stop_pub 时，不再 anchor，fast_state_.valid 保持为 true 但不会被发布
+            if (odom_imu_pub_en_ && flg_EKF_inited_ &&
+                !(diverged_ && divergence_action_ == DivergenceAction::kStopPub)) {
                 std::lock_guard<std::mutex> lk(fast_state_mtx_);
                 fast_state_.pos = state_point_.pos;
                 fast_state_.rot = Eigen::Quaterniond(state_point_.rot.matrix()).normalized();
@@ -374,6 +412,10 @@ void LaserMapping::Run() {
                 fast_state_.grav = Eigen::Vector3d(state_point_.grav[0], state_point_.grav[1], state_point_.grav[2]);
                 fast_state_.time = lidar_end_time_;
                 fast_state_.valid = true;
+                // anchor 后 bias 已被 EKF 更新，旧的 (omega_prev, acc_body_prev) 不再适用，需失效
+                // 下一条 IMU 走 Forward Euler 兜底 1 步，再恢复中点积分
+                fast_state_.has_prev_imu = false;
+                // 与 lidar_end_time_ 对齐，减少 IMU 时间戳略早于本帧末端时的负 dt
                 last_imu_integrate_time_ = lidar_end_time_;
             }
         },
@@ -490,6 +532,7 @@ void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
     imu_buffer_.emplace_back(msg);
     mtx_buffer_.unlock();
 
+    // APEX：入队后立刻用本帧 IMU 推进 fast_state_ 并发布（与主线程顺序 spin，无并发写 kf_）
     if (odom_imu_pub_en_) {
         IntegrateImuAndPublish(msg);
     }
@@ -742,11 +785,19 @@ void LaserMapping::PublishPath(const ros::Publisher pub_path) {
 }
 
 void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
+    // APEX：发散检测开启且已发散 + 动作为 stop_pub 时，停止发布主里程计；PX4 自身的 innovation gate
+    // 会自然回退到 IMU 推算，比 LIO 给出"高自信但错"的位姿安全得多
+    if (divergence_check_en_ && diverged_ && divergence_action_ == DivergenceAction::kStopPub) {
+        return;
+    }
+
     odom_aft_mapped_.header.frame_id = tf_world_frame_;
     odom_aft_mapped_.child_frame_id = tf_imu_frame_;
     odom_aft_mapped_.header.stamp = ros::Time().fromSec(lidar_end_time_);  // ros::Time().fromSec(lidar_end_time_);
     SetPosestamp(odom_aft_mapped_.pose);
-    pub_odom_aft_mapped.publish(odom_aft_mapped_);
+
+    // APEX 修复上游 bug：原版 publish 在协方差赋值之前，导致每帧发布的协方差实际是上一帧的值（滞后 1 帧）。
+    // 现在调换顺序：先写协方差，再发布，保证 pose.covariance 与本帧 pose 时间同步。
     auto P = kf_.get_P();
     for (int i = 0; i < 6; i++) {
         int k = i < 3 ? i + 3 : i - 3;
@@ -757,6 +808,7 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
         odom_aft_mapped_.pose.covariance[i * 6 + 4] = P(k, 1);
         odom_aft_mapped_.pose.covariance[i * 6 + 5] = P(k, 2);
     }
+    pub_odom_aft_mapped.publish(odom_aft_mapped_);
 
     static tf::TransformBroadcaster br;
     tf::Transform transform;
@@ -771,8 +823,93 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
     br.sendTransform(tf::StampedTransform(transform, odom_aft_mapped_.header.stamp, tf_world_frame_, tf_imu_frame_));
 }
 
+bool LaserMapping::CheckAndUpdateDivergence() {
+    // 已经发散（sticky）：直接返回，不再做任何状态更新
+    if (diverged_) {
+        return true;
+    }
+    // 未启用 / EKF 还在 INIT 阶段：直接放行
+    if (!divergence_check_en_ || !flg_EKF_inited_) {
+        return false;
+    }
+
+    // ----- 硬故障：NaN / Inf / 速度爆掉 -----
+    bool hard_fail = false;
+    const Eigen::Vector3d pos(state_point_.pos[0], state_point_.pos[1], state_point_.pos[2]);
+    const Eigen::Vector3d vel(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
+    if (!pos.allFinite() || !vel.allFinite()) {
+        LOG(ERROR) << "[divergence] non-finite pos/vel: pos=" << pos.transpose()
+                   << " vel=" << vel.transpose();
+        hard_fail = true;
+    }
+    const double q_norm = Eigen::Quaterniond(state_point_.rot.matrix()).norm();
+    if (!std::isfinite(q_norm)) {
+        LOG(ERROR) << "[divergence] non-finite rotation";
+        hard_fail = true;
+    }
+    const double vmag = vel.norm();
+    if (vmag > div_vel_max_) {
+        LOG(ERROR) << "[divergence] vel " << vmag << " m/s exceeds vel_max " << div_vel_max_;
+        hard_fail = true;
+    }
+
+    // ----- 中等故障：EKF 位置协方差对角线开根号超过阈值（位置 1-sigma > pos_cov_max 米）-----
+    auto P = kf_.get_P();
+    // state_ikfom 中 pos 索引为 [3,4,5]（与 PublishOdometry 中 k = i<3 ? i+3 : i-3 的约定对齐）
+    const double sx = std::sqrt(std::max(0.0, P(3, 3)));
+    const double sy = std::sqrt(std::max(0.0, P(4, 4)));
+    const double sz = std::sqrt(std::max(0.0, P(5, 5)));
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) {
+        LOG(ERROR) << "[divergence] non-finite position covariance";
+        hard_fail = true;
+    } else if (std::max({sx, sy, sz}) > div_pos_cov_max_) {
+        LOG(ERROR) << "[divergence] pos sigma (" << sx << ", " << sy << ", " << sz
+                   << ") exceeds pos_cov_max " << div_pos_cov_max_;
+        hard_fail = true;
+    }
+
+    // ----- 软故障：连续 N 帧有效点过少（环境退化 / 长走廊 / 全白墙）-----
+    if (effect_feat_num_ < div_min_eff_pts_) {
+        ++low_eff_consecutive_;
+        if (low_eff_consecutive_ == div_min_eff_consecutive_) {
+            // 临界点首次记一条 WARN，避免每帧刷屏
+            LOG(WARNING) << "[divergence] effect_feat_num low for " << low_eff_consecutive_
+                         << " consecutive frames, threshold " << div_min_eff_pts_;
+        }
+        if (low_eff_consecutive_ >= div_min_eff_consecutive_) {
+            hard_fail = true;
+        }
+    } else {
+        low_eff_consecutive_ = 0;
+    }
+
+    if (hard_fail) {
+        diverged_ = true;
+        LOG(ERROR) << "[divergence] LIO marked DIVERGED, action="
+                   << (divergence_action_ == DivergenceAction::kStopPub ? "stop_pub" : "warn")
+                   << " (sticky; restart node to clear)";
+    }
+    return hard_fail;
+}
+
+// 用旋转向量 phi（rad）构造对应单位四元数 dq = Exp(phi)；小角度时退化为线性近似避免数值损失
+static inline Eigen::Quaterniond ExpQuat(const Eigen::Vector3d &phi) {
+    const double ang = phi.norm();
+    if (ang > 1e-12) {
+        return Eigen::Quaterniond(Eigen::AngleAxisd(ang, phi / ang));
+    }
+    return Eigen::Quaterniond(1.0, 0.5 * phi.x(), 0.5 * phi.y(), 0.5 * phi.z());
+}
+
 void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg) {
-    std::lock_guard<std::mutex> lk(fast_state_mtx_);
+    // APEX：发散且动作为 stop_pub → 高频里程计与主里程计同步静默
+    // 注意 diverged_ 由 LiDAR 帧路径写、IMU 帧路径只读，单线程 spin 下无需加锁
+    if (diverged_ && divergence_action_ == DivergenceAction::kStopPub) {
+        return;
+    }
+
+    // 用 unique_lock：函数尾部需要在持锁内拷贝快照后再 unlock()，把 publish 留到锁外
+    std::unique_lock<std::mutex> lk(fast_state_mtx_);
     if (!fast_state_.valid || p_imu_ == nullptr || !p_imu_->IMUInited()) {
         return;
     }
@@ -783,8 +920,18 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
         return;
     }
     const double dt = t - last_imu_integrate_time_;
-    if (dt <= 0.0 || dt > 0.1) {
+    // dt 异常分两类处理，避免「时钟被回跳的脏 IMU 拖坏」：
+    //   1) dt <= 0：时间戳回跳 / 重复（驱动重排序、USB 抖动等）。完全丢弃当前条，
+    //      但 **保留旧时钟**，等待时间戳追上；若直接前移会让下一条正常 IMU 出现
+    //      虚假大 dt 而再被丢弃，导致高频里程计间歇性冻结。
+    //   2) dt > 0.1：合理的大间隔（IMU 真丢包/暂停）。前移时钟，缓存失效，下一条
+    //      走 Forward Euler 兜底 1 步。
+    if (dt <= 0.0) {
+        return;
+    }
+    if (dt > 0.1) {
         last_imu_integrate_time_ = t;
+        fast_state_.has_prev_imu = false;
         return;
     }
 
@@ -792,49 +939,83 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
     if (mean_acc_norm < 1e-6) {
         return;
     }
+    // 与 imu_processing 中 UndistortPcl 一致：把驱动原始加计缩放到 ~g 量级再减 ba
     const double acc_scale = common::G_m_s2 / mean_acc_norm;
 
     Eigen::Vector3d acc_raw(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
     Eigen::Vector3d gyr_raw(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
     acc_raw *= acc_scale;
 
-    const Eigen::Vector3d acc_body = acc_raw - fast_state_.ba;
-    const Eigen::Vector3d omega = gyr_raw - fast_state_.bg;
+    // 当前 IMU 已扣零偏的角速度与机体系比力（不带重力）
+    const Eigen::Vector3d acc_body_curr = acc_raw - fast_state_.ba;
+    const Eigen::Vector3d omega_curr = gyr_raw - fast_state_.bg;
 
-    const Eigen::Vector3d dtheta = omega * dt;
-    Eigen::Quaterniond dq;
-    const double ang = dtheta.norm();
-    if (ang > 1e-12) {
-        dq = Eigen::Quaterniond(Eigen::AngleAxisd(ang, dtheta / ang));
+    // ===== 中点积分（Midpoint）=====
+    // 思路：用前一拍与当前拍 IMU 的「平均」做角速度 / 比力，且把比力转世界系时使用「半步姿态」(rot_mid)，
+    //      再用平均世界系加速度推 vel/pos，姿态做整步更新。
+    //   - 与 Forward Euler 相比，旋转/机动场景下减少了「姿态先动 / 比力后转」的半步偏差。
+    //   - anchor 后或 dt 异常后，前一拍缓存失效，本帧自动退化为 Forward Euler，仅 1 步过渡，无跳变。
+    Eigen::Vector3d omega_avg, acc_body_avg;
+    if (fast_state_.has_prev_imu) {
+        omega_avg = 0.5 * (fast_state_.omega_prev + omega_curr);
+        acc_body_avg = 0.5 * (fast_state_.acc_body_prev + acc_body_curr);
     } else {
-        dq = Eigen::Quaterniond(1.0, 0.5 * dtheta.x(), 0.5 * dtheta.y(), 0.5 * dtheta.z());
+        // 退化分支：等价于原 Forward Euler 行为
+        omega_avg = omega_curr;
+        acc_body_avg = acc_body_curr;
     }
 
-    const Eigen::Vector3d acc_world = fast_state_.rot * acc_body + fast_state_.grav;
+    // 半步姿态：rot_mid = rot_k * Exp(omega_avg * dt/2)，用于把机体系比力转到「时间中点」的世界系
+    const Eigen::Quaterniond dq_half = ExpQuat(omega_avg * (0.5 * dt));
+    const Eigen::Quaterniond rot_mid = (fast_state_.rot * dq_half).normalized();
 
-    fast_state_.pos += fast_state_.vel * dt + 0.5 * acc_world * dt * dt;
-    fast_state_.vel += acc_world * dt;
-    fast_state_.rot = (fast_state_.rot * dq).normalized();
+    // 时间中点的世界系加速度（机体比力 + 重力）
+    const Eigen::Vector3d acc_world_mid = rot_mid * acc_body_avg + fast_state_.grav;
+
+    // 速度先算新值；位置用「平均速度」推进（数学上 = v_k*dt + 0.5*a*dt^2，但更稳）
+    const Eigen::Vector3d vel_new = fast_state_.vel + acc_world_mid * dt;
+    fast_state_.pos += 0.5 * (fast_state_.vel + vel_new) * dt;
+    fast_state_.vel = vel_new;
+
+    // 姿态做整步更新：rot_{k+1} = rot_k * Exp(omega_avg * dt)
+    fast_state_.rot = (fast_state_.rot * ExpQuat(omega_avg * dt)).normalized();
+
     fast_state_.time = t;
     last_imu_integrate_time_ = t;
 
-    PublishOdometryIMU(msg->header.stamp);
+    // 缓存当前拍，供下一次中点积分用
+    fast_state_.omega_prev = omega_curr;
+    fast_state_.acc_body_prev = acc_body_curr;
+    fast_state_.has_prev_imu = true;
+
+    // 持锁期内只「快照」当前 fast_state_ 到栈，发布动作放到锁外，避免
+    // ros::Publisher::publish 的序列化/IO 阻塞 anchor 写。当前单线程 spin 不会
+    // 真正并发，但留好接口防止未来切到 AsyncSpinner 时退化。
+    const Eigen::Vector3d pos_snap = fast_state_.pos;
+    const Eigen::Quaterniond rot_snap = fast_state_.rot;
+    const Eigen::Vector3d vel_snap = fast_state_.vel;
+    lk.unlock();
+
+    PublishOdometryIMU(msg->header.stamp, pos_snap, rot_snap, vel_snap);
 }
 
-void LaserMapping::PublishOdometryIMU(const ros::Time &stamp) {
+void LaserMapping::PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vector3d &pos,
+                                      const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel) {
+    // 注意：本函数不再读 fast_state_，全部走调用方传入的快照，避免 publish() IO 阻塞 fast_state_mtx_。
     odom_imu_msg_.header.frame_id = tf_world_frame_;
     odom_imu_msg_.child_frame_id = tf_imu_frame_;
     odom_imu_msg_.header.stamp = stamp;
-    odom_imu_msg_.pose.pose.position.x = fast_state_.pos.x();
-    odom_imu_msg_.pose.pose.position.y = fast_state_.pos.y();
-    odom_imu_msg_.pose.pose.position.z = fast_state_.pos.z();
-    odom_imu_msg_.pose.pose.orientation.w = fast_state_.rot.w();
-    odom_imu_msg_.pose.pose.orientation.x = fast_state_.rot.x();
-    odom_imu_msg_.pose.pose.orientation.y = fast_state_.rot.y();
-    odom_imu_msg_.pose.pose.orientation.z = fast_state_.rot.z();
-    odom_imu_msg_.twist.twist.linear.x = fast_state_.vel.x();
-    odom_imu_msg_.twist.twist.linear.y = fast_state_.vel.y();
-    odom_imu_msg_.twist.twist.linear.z = fast_state_.vel.z();
+    odom_imu_msg_.pose.pose.position.x = pos.x();
+    odom_imu_msg_.pose.pose.position.y = pos.y();
+    odom_imu_msg_.pose.pose.position.z = pos.z();
+    odom_imu_msg_.pose.pose.orientation.w = rot.w();
+    odom_imu_msg_.pose.pose.orientation.x = rot.x();
+    odom_imu_msg_.pose.pose.orientation.y = rot.y();
+    odom_imu_msg_.pose.pose.orientation.z = rot.z();
+    // 注意：twist.linear 为「世界系」线速度；若下游按 ROS 惯例期望机体系速度，需在转发节点旋转
+    odom_imu_msg_.twist.twist.linear.x = vel.x();
+    odom_imu_msg_.twist.twist.linear.y = vel.y();
+    odom_imu_msg_.twist.twist.linear.z = vel.z();
     if (pub_odom_imu_) {
         pub_odom_imu_.publish(odom_imu_msg_);
     }

@@ -37,7 +37,9 @@ class ImuProcess {
     void Process(const common::MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state,
                  PointCloudType::Ptr pcl_un_);
 
+    /// APEX：静止初始化阶段得到的平均加速度模长，用于 IMU 加计与 g 同量级缩放（与 UndistortPcl 一致）
     const common::V3D &GetMeanAcc() const { return mean_acc_; }
+    /// APEX：IMU 初始化是否完成；未完成时高频里程计不进行积分，避免 bias 未收敛
     bool IMUInited() const { return !imu_need_init_; }
 
     std::ofstream fout_imu_;

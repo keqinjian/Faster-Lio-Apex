@@ -21,10 +21,96 @@
 
 ### 核心思路
 
-- 维护一个与主 EKF **完全独立**的轻量镜像状态 `FastOdomState`（pos / rot / vel / bg / ba / grav）。
-- 每帧 LiDAR 更新完 iEKF 后，把主 EKF 的 `state_point_` 复制进镜像态，同时把 `last_imu_integrate_time_` 重置到 `lidar_end_time_`。
-- 每收一条 IMU，在镜像态上做中点法前向积分（rigid body integration, no covariance），立即发布 `/Odometry_imu`。
+- 维护一个与主 EKF **完全独立**的轻量镜像状态 `FastOdomState`（pos / rot / vel / bg / ba / grav + 上一拍 IMU 缓存）。
+- 每帧 LiDAR 更新完 iEKF 后，把主 EKF 的 `state_point_` 复制进镜像态，同时把 `last_imu_integrate_time_` 重置到 `lidar_end_time_`，并把 `has_prev_imu` 置为 false（bias 已变，旧缓存失效）。
+- 每收一条 IMU，在镜像态上做**中点法**前向积分（midpoint integration, no covariance），立即发布 `/Odometry_imu`。
 - 不广播高频 TF，不填协方差，避免 TF 树冲突和下游二次融合歧义。
+
+#### 中点积分细节
+
+- 缓存上一拍已扣零偏的 `omega_prev` / `acc_body_prev`，本拍取与当前的算术平均 `omega_avg` / `acc_body_avg`。
+- 用「半步姿态」`rot_mid = rot_k * Exp(omega_avg * dt/2)` 把 `acc_body_avg` 转到时间中点的世界系，再加 `grav` 得到 `acc_world_mid`。
+- 速度先算新值；位置用 `0.5 * (vel_old + vel_new) * dt` 推进（与 `v*dt + 0.5*a*dt^2` 等价但数值更稳）。
+- 姿态做整步更新 `rot_{k+1} = rot_k * Exp(omega_avg * dt)`。
+- **退化兜底**：anchor 后第一条 IMU、或 `dt` 异常被丢弃后第一条 IMU，`has_prev_imu = false`，本帧自动退回 Forward Euler，仅 1 步过渡，无跳变；从下一条起恢复中点积分。
+
+#### dt 异常的两类分开处理（飞行安全相关）
+
+中点积分上线后审查发现：若把 `dt <= 0` 与 `dt > 0.1` 合并处理（都做「前移时钟 + 缓存失效」），在 IMU 时间戳出现回跳/重复（USB 抖动、驱动重排序）时会把 `last_imu_integrate_time_` 拉到一个**比上一条更早**的时间，从而使下一条正常 IMU 出现虚假的大 dt（甚至再次被 0.1s 阈值丢掉），表现为高频里程计**间歇性冻结**。
+
+修复后语义：
+
+- `dt <= 0`：完全丢弃当前条，**保留旧时钟**，等待时间戳追上。
+- `dt > 0.1`：合理的大间隔（IMU 真丢包/暂停），前移时钟 + `has_prev_imu = false`，下一条走 Euler 兜底 1 步。
+
+#### 持锁期间不做 publish IO
+
+`IntegrateImuAndPublish` 由 `lock_guard` 改为 `unique_lock`，在更新完 `fast_state_` 后把 pos / rot / vel 拷贝到栈再 `unlock()`，最后调用 `PublishOdometryIMU(..., pos_snap, rot_snap, vel_snap)`。`PublishOdometryIMU` 形参也由「读取成员」改为「接受快照」。当前单线程 spin 不会真正并发，此改动是为防止未来切到 `AsyncSpinner` 时序列化/IO 阻塞 anchor 写。
+
+---
+
+## Part 3. 上游 Bug：`PublishOdometry` 协方差与 publish 顺序错位
+
+**位置**：`src/laser_mapping.cc::PublishOdometry`
+
+原版代码：
+
+```cpp
+SetPosestamp(odom_aft_mapped_.pose);
+pub_odom_aft_mapped.publish(odom_aft_mapped_);   // ← 先发布
+auto P = kf_.get_P();
+for (int i = 0; i < 6; i++) {                    // ← 然后才填 covariance
+    ...
+    odom_aft_mapped_.pose.covariance[i * 6 + ...] = P(...);
+}
+```
+
+ROS publisher 在 `publish()` 内同步序列化消息字节，所以每帧实际发出去的协方差是**上一帧**写入的。下游若依赖 `pose.covariance` 做融合判断，会拿到滞后 1 帧（≈ 50 ms）的协方差。
+
+**修复**：把 publish 调用挪到协方差填完之后。一行改动，零行为风险。
+
+---
+
+## Part 4. 发散检测（不含自动重启）
+
+**动机**：LIO 在长走廊、纯白墙、剧烈遮挡或外参错误时可能解发散，给出"高自信但错"的位姿；下游 PX4 EKF2 一旦相信，飞机会撞墙。
+
+**为什么不在 LIO 内部做自动重启**：
+
+- 飞行中清空 iVox 地图 → LIO 需要数秒才能重建局部地图；
+- EKF 重新初始化必须依赖**静止**的 IMU 样本，飞行中没有；
+- 重启瞬间位置跳到 (0,0,0)，PX4 会触发 innovation reject，可能直接进 RTL/landing；
+- 误判一次的代价远大于"不重启只静默"。
+
+**正确分层**：LIO 只负责 *detect + 静默 / 警告*；真正的"重启"应由外层守护节点根据 PX4 `armed` 状态决定，**只在 disarmed + 地面**时通过 `rosnode kill` + 重启 launch 完成。
+
+**实现摘要**：
+
+| 项 | 说明 |
+|---|---|
+| 触发条件 | NaN/Inf；vel > `vel_max`；位置 1-sigma > `pos_cov_max`；有效点数连续 N 帧低于 `min_eff_pts` |
+| 动作 `"warn"` (默认) | 仅 LOG ERROR，照常发布 `/Odometry` 与 `/Odometry_imu` |
+| 动作 `"stop_pub"` | 发散后立刻停止发布两个里程计话题；fast_state_ 也不再 anchor。PX4 自己 IMU 推算回退 |
+| sticky | `diverged_` 一旦置 true 永不自动清除，需重启节点。避免阈值边缘振荡 |
+| 写入路径 | `Run()` 中 `kf_.get_x()` 之后调用 `CheckAndUpdateDivergence()` |
+| 读取路径 | `PublishOdometry` 与 `IntegrateImuAndPublish` 入口短路 |
+
+**新 YAML 段**（`mid360.yaml`，缺省值见代码 `LoadParams`）：
+
+```yaml
+divergence:
+    enable: true
+    action: "warn"           # "warn" | "stop_pub"
+    vel_max: 30.0            # m/s
+    pos_cov_max: 1.0         # m
+    min_eff_pts: 50
+    min_eff_consecutive: 10  # 帧
+```
+
+**调参建议**：
+- 地面 / RoboMaster 场景：`vel_max` 调到 5~10 m/s 更敏感。
+- 首次部署：`action: "warn"` + 录 rosbag 看 ERROR 日志会不会误报；确认后再切 `"stop_pub"`。
+- `pos_cov_max` 是相对宽松的兜底（1m），主要捕获"EKF 自己已经怀疑"的发散；正常飞行 P 对角元远低于此。
 
 ### 涉及文件
 

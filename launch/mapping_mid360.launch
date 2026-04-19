@@ -1,13 +1,17 @@
 <launch>
-	<!-- Launch file for Livox Mid360 LiDAR -->
-	<arg name="rviz" default="true" />
-	<rosparam command="load" file="$(find faster_lio)/config/mid360.yaml" />
+    <!-- Livox MID360 + FASTER-LIO-APEX：参数以 config/mid360.yaml 为准（含 odom_imu_pub_en、ivox_capacity 等） -->
 
-	<param name="runtime_pos_log_enable" type="bool" value="false" />
-	<node pkg="faster_lio" type="run_mapping_online" name="laserMapping" output="screen" />
+    <arg name="rviz" default="false" />
 
-	<group if="$(arg rviz)">
-		<node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz" args="-d $(find faster_lio)/config/rviz/faster_lio.rviz" />
-	</group>
+    <!-- 加载整包 YAML；高频里程计开关与话题名在 yaml 的 publish / ivox_capacity 段 -->
+    <rosparam command="load" file="$(find faster_lio)/config/mid360.yaml" />
 
+    <!-- yaml 中无此项，在此覆盖；true 时打印更多位姿类调试日志 -->
+    <param name="runtime_pos_log_enable" type="bool" value="1" />
+    <node pkg="faster_lio" type="run_mapping_online" name="laserMapping" output="screen" />
+
+    <group if="$(arg rviz)">
+        <node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz"
+              args="-d $(find faster_lio)/rviz_cfg/loam_livox.rviz" />
+    </group>
 </launch>

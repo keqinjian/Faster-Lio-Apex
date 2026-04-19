@@ -73,8 +73,12 @@ class LaserMapping {
 
     void MapIncremental();
 
+    /// APEX：每帧 IMU 上对镜像状态做刚体积分并发布（与主 EKF 解耦，不改 kf_）
     void IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg);
-    void PublishOdometryIMU(const ros::Time &stamp);
+    /// APEX：发布 nav_msgs/Odometry 到 odom_imu_topic_（twist.linear 为世界系线速度）。
+    /// 形参为调用方在持锁内拷贝出的 fast_state_ 快照，避免 publish 的 IO 阻塞 fast_state_mtx_。
+    void PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vector3d &pos,
+                            const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel);
 
     void SubAndPubToROS(ros::NodeHandle &nh);
 
@@ -175,27 +179,57 @@ class LaserMapping {
     nav_msgs::Path path_;
     geometry_msgs::PoseStamped msg_body_pose_;
 
-    /////////////////////////  high-freq IMU odometry (scheme A) /////////////////////////////////
+    // ========== FASTER-LIO-APEX：方案 A（高频 IMU 里程计，与 LiDAR 帧率主 /Odometry 并存）==========
+    // 每帧 LiDAR 完成 iEKF 更新后，将 EKF 状态拷贝到 fast_state_；帧间仅用 IMU 前向积分外推并发布。
+    // 积分方式：中点法（Midpoint）。与 Forward Euler 相比，旋转/机动期间能显著降低 50ms 内的位置/速度误差。
     struct FastOdomState {
-        Eigen::Vector3d pos = Eigen::Vector3d::Zero();
-        Eigen::Quaterniond rot = Eigen::Quaterniond::Identity();
-        Eigen::Vector3d vel = Eigen::Vector3d::Zero();
-        Eigen::Vector3d bg = Eigen::Vector3d::Zero();
-        Eigen::Vector3d ba = Eigen::Vector3d::Zero();
-        Eigen::Vector3d grav = Eigen::Vector3d::Zero();
-        double time = -1.0;
-        bool valid = false;
+        Eigen::Vector3d pos = Eigen::Vector3d::Zero();               // 世界系位置（与 EKF 对齐）
+        Eigen::Quaterniond rot = Eigen::Quaterniond::Identity();     // 世界系姿态
+        Eigen::Vector3d vel = Eigen::Vector3d::Zero();               // 世界系线速度
+        Eigen::Vector3d bg = Eigen::Vector3d::Zero();                // 陀螺零偏（LiDAR 更新时从 EKF 快照）
+        Eigen::Vector3d ba = Eigen::Vector3d::Zero();                // 加计零偏快照
+        Eigen::Vector3d grav = Eigen::Vector3d::Zero();              // EKF 重力（世界系），与 UndistortPcl 一致
+        double time = -1.0;                                          // 记录用时间戳
+        bool valid = false;  // EKF 已过 INIT_TIME 且至少 re-anchor 一次后为 true；此前不发布高频里程计
+
+        // ----- 中点积分缓存（前一拍 IMU 已扣零偏后的量，记录在 fast_state_ 同步坐标下）-----
+        // anchor 后 bias 会变化，旧值不再适用，因此在 anchor 时一律置 has_prev_imu = false，
+        // 第一条新 IMU 走 Forward Euler 兜底，从第二条起用 (prev,curr) 平均做中点积分。
+        Eigen::Vector3d omega_prev = Eigen::Vector3d::Zero();
+        Eigen::Vector3d acc_body_prev = Eigen::Vector3d::Zero();
+        bool has_prev_imu = false;
     };
 
-    FastOdomState fast_state_;
-    std::mutex fast_state_mtx_;
-    double last_imu_integrate_time_ = -1.0;
+    FastOdomState fast_state_;                    // 镜像状态，不修改 kf_ / state_point_
+    std::mutex fast_state_mtx_;                  // 保护 fast_state_（预留多线程 spin；当前顺序 spin 亦无害）
+    double last_imu_integrate_time_ = -1.0;     // 上一 IMU 积分时刻，用于 dt；与 lidar_end 对齐防乱序
 
-    bool odom_imu_pub_en_ = false;
-    std::string odom_imu_topic_ = "/Odometry_imu";
+    bool odom_imu_pub_en_ = false;               // YAML/ROS：publish/odom_imu_pub_en，默认关
+    std::string odom_imu_topic_ = "/Odometry_imu";  // YAML/ROS：publish/odom_imu_topic
 
-    ros::Publisher pub_odom_imu_;
+    ros::Publisher pub_odom_imu_;                // 高频 nav_msgs/Odometry（默认不写 TF，避免与 /Odometry 冲突）
     nav_msgs::Odometry odom_imu_msg_;
+
+    // ========== FASTER-LIO-APEX：发散检测（不做自动重启，仅 warn / 静默发布）==========
+    // 设计原则：飞行中 LIO 内部的 reinit 是危险动作（地图清空、需要静止 IMU 重新初始化），
+    //          只在地面 / disarmed 时才适合做。本检测器只负责 detect + 静默 + 警告日志，
+    //          不主动触碰 kf_ / ivox_ / p_imu_。真正的"重启"应由外层守护节点根据 armed 状态决定。
+    enum class DivergenceAction {
+        kWarn = 0,      // 仅 LOG 警告，正常发布
+        kStopPub = 1,   // 警告 + 停止发布 /Odometry 与 /Odometry_imu，让 PX4 自然回退到 IMU 推算
+    };
+
+    bool divergence_check_en_ = false;             // YAML：divergence/enable
+    DivergenceAction divergence_action_ = DivergenceAction::kWarn;  // YAML：divergence/action
+    double div_vel_max_ = 30.0;                    // YAML：divergence/vel_max（m/s），超此值视为发散
+    double div_pos_cov_max_ = 1.0;                 // YAML：divergence/pos_cov_max（m），位置标准差超此视为发散
+    int div_min_eff_pts_ = 50;                     // YAML：divergence/min_eff_pts，单帧有效点低于此为"软"问题
+    int div_min_eff_consecutive_ = 10;             // YAML：divergence/min_eff_consecutive，软问题持续 N 帧才算发散
+    int low_eff_consecutive_ = 0;                  // 计数器
+    bool diverged_ = false;                        // 一旦置 true 永不自动恢复，需重启节点（飞行安全）
+
+    /// APEX：每帧 EKF 更新后调用；返回 true 表示 *本帧* 检测到发散（diverged_ 一旦置位永不自动清除）
+    bool CheckAndUpdateDivergence();
 };
 
 }  // namespace faster_lio
