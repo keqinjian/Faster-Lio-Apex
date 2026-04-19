@@ -215,6 +215,59 @@ ivox_capacity: 100000
 
 ---
 
+## v1.2 安全加固（2026-04，发散保护回归与增强）
+
+> 背景：v1.1 加入了"软发散自动恢复"，但相对 v1.0/原版存在**潜在保护弱化**——v1.0 任何发散均 sticky，v1.2 软发散可恢复，极端情况下可能在错位地图上"假恢复"。本次 v1.2 在不牺牲恢复能力的前提下加两道安全门，让"v1.2 保护强度 ≥ v1.0"可证明，同时**不引入推测性逻辑**（如 σ 增长率），保持代码量克制。
+
+### 加固 1：软发散恢复需 ICP 残差校验（最关键）
+
+**问题**：v1.1 仅靠 `effect_feat_num >= recover_eff_pts` 判定恢复。若飞机在软发散期漂到新区域，新观测可能在「冻结的旧地图」上产生大量错位 inlier，`effect_feat_num` 也会很高 → 误判恢复 → 发布错误位姿。
+
+**修复**：恢复条件升级为「effect_feat_num 达标」**且**「ICP 残差均值 ≤ `recover_residual_max`（默认 5 cm）」。正常贴地飞行残差 1~3 cm，错位匹配残差通常 ≥ 10 cm，能可靠区分。残差直接读 `corr_pts_[i][3]`（ObsModel 已写入 point-to-plane 距离），零额外计算。
+
+### 加固 2：软发散自动恢复总开关 `soft_recovery_en`
+
+**保证**：用户可在 yaml 设 `divergence/soft_recovery_en: false` → 软发散触发即升级硬发散（sticky），行为**完全等同 v1.0**。这是 "v1.2 保护强度 ≥ v1.0" 的可证明退路：
+
+| 模式 | 软发散行为 | 等价于 |
+|---|---|---|
+| `soft_recovery_en: false` | 触发即 sticky 硬发散 | v1.0（保守） |
+| `soft_recovery_en: true`（默认） | 双门槛恢复 + 残差校验 + 超时升级 | v1.2 智能模式 |
+
+**首飞 / 阈值未调好时强烈建议 `false`，确认 ICP 残差均值实测分布后再开 `true`。**
+
+### 新增 yaml 参数（向后兼容，未提供则默认值生效）
+
+```yaml
+divergence:
+    soft_recovery_en: true        # false 退化为 v1.0 行为
+    recover_residual_max: 0.05    # m，ICP 残差均值上限（地图一致性安全门）
+```
+
+### 受影响代码
+
+- `include/laser_mapping.h`：新增 `div_soft_recovery_en_`、`div_recover_residual_max_` 两个成员。
+- `src/laser_mapping.cc`：
+  - `LoadParams` / `LoadParamsFromYAML` 读取 2 个新参数。
+  - `CheckAndUpdateDivergence` 增加 ICP 残差均值计算、双门槛恢复、`soft_recovery_en` 短路。
+- `config/mid360.yaml`：补全 2 个新参数及详细中文注释。
+
+### 行为等价性矩阵（**完全可证明**）
+
+| 配置 | publish | anchor | MapIncremental | 等价于 |
+|---|---|---|---|---|
+| `enable: false` | 始终 | 始终 | 始终 | **原版**（CheckAndUpdate 提前 return） |
+| `enable: true, action: warn` | 始终 | 始终 | 始终 | **原版**（仅多发散日志，所有 stop 分支需要 `kStopPub`） |
+| `enable: true, action: stop_pub, soft_recovery_en: false` | 发散后停 | 同上 | 同上 | **v1.0**（任何触发即 sticky） |
+| `enable: true, action: stop_pub, soft_recovery_en: true` | 发散后停，恢复后续 | 同上 | 软发散冻结 | v1.2 智能模式 |
+
+后两档下，所有 v1.0 触发的硬条件（NaN / `vel_max` / `pos_cov_max`）均 sticky 不可恢复；新增的恢复路径必须同时穿过双门槛 + 残差校验 + 超时兜底。
+
+> **设计取舍说明（2026-04 复审决议）**：
+> 曾设计 σ 增长率检测（`pos_cov_grow_ratio`），后因「未实测验证 faster-lio EKF 的 σ 是否真的会暴涨」+「`pos_sigma_min_` 历史极小值有沉默式失效风险」而**主动删除**。坚持只保留有把握的检测路径，避免"看着唬人但抓不到的死代码"。
+
+---
+
 ## 机载验收路径
 
 1. `rostopic hz /Odometry` 应 ≈ 20 Hz（未变）。

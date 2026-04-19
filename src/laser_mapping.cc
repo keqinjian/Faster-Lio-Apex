@@ -114,6 +114,19 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     nh.param<double>("divergence/pos_cov_max", div_pos_cov_max_, 1.0);
     nh.param<int>("divergence/min_eff_pts", div_min_eff_pts_, 50);
     nh.param<int>("divergence/min_eff_consecutive", div_min_eff_consecutive_, 10);
+    // APEX v1.2：软发散是否允许自动恢复。false 时退化为 v1.0 行为（一旦触发即 sticky）
+    nh.param<bool>("divergence/soft_recovery_en", div_soft_recovery_en_, true);
+    // APEX：软发散自动恢复参数；recover_eff_pts 应 >= min_eff_pts 以避免阈值边缘抖动
+    nh.param<int>("divergence/recover_eff_pts", div_recover_eff_pts_, 100);
+    nh.param<int>("divergence/recover_consecutive", div_recover_consecutive_, 20);
+    nh.param<int>("divergence/soft_timeout_consecutive", div_soft_timeout_consecutive_, 600);
+    // APEX v1.2 安全加固：恢复时同时校验 ICP 残差均值（防错位地图假恢复）
+    nh.param<double>("divergence/recover_residual_max", div_recover_residual_max_, 0.05);
+    if (div_recover_eff_pts_ < div_min_eff_pts_) {
+        LOG(WARNING) << "[divergence] recover_eff_pts (" << div_recover_eff_pts_
+                     << ") < min_eff_pts (" << div_min_eff_pts_ << "), forcing equal to avoid hysteresis loop";
+        div_recover_eff_pts_ = div_min_eff_pts_;
+    }
 
     LOG(INFO) << "lidar_type " << lidar_type;
     if (lidar_type == 1) {
@@ -231,6 +244,16 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
             if (div["pos_cov_max"]) div_pos_cov_max_ = div["pos_cov_max"].as<double>();
             if (div["min_eff_pts"]) div_min_eff_pts_ = div["min_eff_pts"].as<int>();
             if (div["min_eff_consecutive"]) div_min_eff_consecutive_ = div["min_eff_consecutive"].as<int>();
+            if (div["soft_recovery_en"]) div_soft_recovery_en_ = div["soft_recovery_en"].as<bool>();
+            if (div["recover_eff_pts"]) div_recover_eff_pts_ = div["recover_eff_pts"].as<int>();
+            if (div["recover_consecutive"]) div_recover_consecutive_ = div["recover_consecutive"].as<int>();
+            if (div["soft_timeout_consecutive"])
+                div_soft_timeout_consecutive_ = div["soft_timeout_consecutive"].as<int>();
+            // APEX v1.2 安全加固
+            if (div["recover_residual_max"]) div_recover_residual_max_ = div["recover_residual_max"].as<double>();
+            if (div_recover_eff_pts_ < div_min_eff_pts_) {
+                div_recover_eff_pts_ = div_min_eff_pts_;
+            }
         }
 
         ivox_options_.resolution_ = yaml["ivox_grid_resolution"].as<float>();
@@ -394,15 +417,16 @@ void LaserMapping::Run() {
             euler_cur_ = SO3ToEuler(state_point_.rot);
             pos_lidar_ = state_point_.pos + state_point_.rot * state_point_.offset_T_L_I;
 
-            // APEX：在 anchor 之前先做发散检测；一旦 diverged_ 置位永不自动清除（飞行安全）
-            // 已发散且动作为 stop_pub 时，跳过 fast_state_ anchor，确保高频里程计也停止外推
+            // APEX：在 anchor 之前先做双档发散检测
+            //   - 硬发散（NaN / vel 爆 / P 爆）：sticky，永不自动清除，需重启节点
+            //   - 软发散（仅 effect_pts 不足）：可恢复，effect_pts 持续高于 recover 阈值后自动清除
             CheckAndUpdateDivergence();
 
             // APEX：本帧 LiDAR iEKF 更新后，用当前 EKF 状态重置高频镜像；帧间漂移由此截断
-            // flg_EKF_inited_ 与原版一致（INIT_TIME 后），避免初始化未完成时外推发散
-            // 已发散且选择 stop_pub 时，不再 anchor，fast_state_.valid 保持为 true 但不会被发布
+            // 任一档发散且 stop_pub 时跳过 anchor；软发散自恢复后此处会重新 anchor，让 fast_state_ 跟上 EKF
+            // anchor 是单步对齐，has_prev_imu = false 保证下一条 IMU 走 Euler 兜底，无跳变
             if (odom_imu_pub_en_ && flg_EKF_inited_ &&
-                !(diverged_ && divergence_action_ == DivergenceAction::kStopPub)) {
+                !(IsDiverged() && divergence_action_ == DivergenceAction::kStopPub)) {
                 std::lock_guard<std::mutex> lk(fast_state_mtx_);
                 fast_state_.pos = state_point_.pos;
                 fast_state_.rot = Eigen::Quaterniond(state_point_.rot.matrix()).normalized();
@@ -421,8 +445,13 @@ void LaserMapping::Run() {
         },
         "IEKF Solve and Update");
 
-    // update local map
-    Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+    // APEX：发散且 stop_pub 时冻结地图增量。否则用「漂移的 state」继续写 iVox 会污染地图，
+    //      让软发散无法可靠恢复，甚至自我升级到硬发散。warn 模式保留原行为，由用户自担风险。
+    const bool freeze_map = divergence_check_en_ && IsDiverged() &&
+                            divergence_action_ == DivergenceAction::kStopPub;
+    if (!freeze_map) {
+        Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
+    }
 
     LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " downsamp " << cur_pts
               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
@@ -785,9 +814,9 @@ void LaserMapping::PublishPath(const ros::Publisher pub_path) {
 }
 
 void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
-    // APEX：发散检测开启且已发散 + 动作为 stop_pub 时，停止发布主里程计；PX4 自身的 innovation gate
-    // 会自然回退到 IMU 推算，比 LIO 给出"高自信但错"的位姿安全得多
-    if (divergence_check_en_ && diverged_ && divergence_action_ == DivergenceAction::kStopPub) {
+    // APEX：发散检测开启 + 动作为 stop_pub 时，停止发布主里程计
+    // 任一档发散（软/硬）都触发；软发散会在 effect_feat_num 恢复后自动清除，硬发散需重启节点
+    if (divergence_check_en_ && IsDiverged() && divergence_action_ == DivergenceAction::kStopPub) {
         return;
     }
 
@@ -823,17 +852,21 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
     br.sendTransform(tf::StampedTransform(transform, odom_aft_mapped_.header.stamp, tf_world_frame_, tf_imu_frame_));
 }
 
-bool LaserMapping::CheckAndUpdateDivergence() {
-    // 已经发散（sticky）：直接返回，不再做任何状态更新
-    if (diverged_) {
-        return true;
-    }
-    // 未启用 / EKF 还在 INIT 阶段：直接放行
+void LaserMapping::CheckAndUpdateDivergence() {
+    // 未启用 / EKF 还在 INIT 阶段：清零计数器后放行
     if (!divergence_check_en_ || !flg_EKF_inited_) {
-        return false;
+        low_eff_consecutive_ = 0;
+        high_eff_consecutive_ = 0;
+        soft_diverged_age_ = 0;
+        return;
     }
 
-    // ----- 硬故障：NaN / Inf / 速度爆掉 -----
+    // ===== 已硬发散：sticky，直接返回（保护强度 = v1.0） =====
+    if (hard_diverged_) {
+        return;
+    }
+
+    // ----- 收集硬故障证据 -----
     bool hard_fail = false;
     const Eigen::Vector3d pos(state_point_.pos[0], state_point_.pos[1], state_point_.pos[2]);
     const Eigen::Vector3d vel(state_point_.vel[0], state_point_.vel[1], state_point_.vel[2]);
@@ -853,9 +886,7 @@ bool LaserMapping::CheckAndUpdateDivergence() {
         hard_fail = true;
     }
 
-    // ----- 中等故障：EKF 位置协方差对角线开根号超过阈值（位置 1-sigma > pos_cov_max 米）-----
     auto P = kf_.get_P();
-    // state_ikfom 中 pos 索引为 [3,4,5]（与 PublishOdometry 中 k = i<3 ? i+3 : i-3 的约定对齐）
     const double sx = std::sqrt(std::max(0.0, P(3, 3)));
     const double sy = std::sqrt(std::max(0.0, P(4, 4)));
     const double sz = std::sqrt(std::max(0.0, P(5, 5)));
@@ -868,28 +899,87 @@ bool LaserMapping::CheckAndUpdateDivergence() {
         hard_fail = true;
     }
 
-    // ----- 软故障：连续 N 帧有效点过少（环境退化 / 长走廊 / 全白墙）-----
+    if (hard_fail) {
+        hard_diverged_ = true;
+        LOG(ERROR) << "[divergence] LIO HARD-DIVERGED (state corrupted), action="
+                   << (divergence_action_ == DivergenceAction::kStopPub ? "stop_pub" : "warn")
+                   << " (sticky; restart node to clear)";
+        return;
+    }
+
+    // ----- 计算本帧 ICP 残差均值（用于软发散恢复门槛与一致性校验）-----
+    // corr_pts_[i][3] = 该 inlier 的 point-to-plane 距离（在 ObsModel 里写入）
+    double residual_mean = 0.0;
+    if (effect_feat_num_ > 0) {
+        double sum = 0.0;
+        for (int i = 0; i < effect_feat_num_; ++i) {
+            sum += std::fabs(corr_pts_[i][3]);
+        }
+        residual_mean = sum / effect_feat_num_;
+    }
+
+    // ===== 软发散：仅观测信息暂时不足；状态未必污染，可在点云 + 残差同时健康后清除 =====
     if (effect_feat_num_ < div_min_eff_pts_) {
         ++low_eff_consecutive_;
-        if (low_eff_consecutive_ == div_min_eff_consecutive_) {
-            // 临界点首次记一条 WARN，避免每帧刷屏
-            LOG(WARNING) << "[divergence] effect_feat_num low for " << low_eff_consecutive_
-                         << " consecutive frames, threshold " << div_min_eff_pts_;
-        }
-        if (low_eff_consecutive_ >= div_min_eff_consecutive_) {
-            hard_fail = true;
+        high_eff_consecutive_ = 0;
+
+        if (!soft_diverged_ && low_eff_consecutive_ == div_min_eff_consecutive_) {
+            // 软发散自动恢复关闭时（首飞/极保守）：触发即升级硬发散，行为 = v1.0
+            // 这是 "v1.2 保护强度 ≥ v1.0" 的可证明保证：用户始终可以通过此开关退回 v1.0 行为
+            if (!div_soft_recovery_en_) {
+                hard_diverged_ = true;
+                LOG(ERROR) << "[divergence] LIO DIVERGED (effect_feat_num low for "
+                           << low_eff_consecutive_ << " frames, soft_recovery disabled)"
+                           << " -> sticky, restart node to clear";
+                return;
+            }
+            soft_diverged_ = true;
+            soft_diverged_age_ = 0;
+            LOG(WARNING) << "[divergence] LIO SOFT-DIVERGED: effect_feat_num low for "
+                         << low_eff_consecutive_ << " frames (< " << div_min_eff_pts_ << ")"
+                         << " -> stop publishing & freeze map, waiting for recovery";
         }
     } else {
         low_eff_consecutive_ = 0;
+
+        if (soft_diverged_) {
+            // 恢复双门槛（关键安全加固）：
+            //   1) effect_feat_num >= recover_eff_pts（点数恢复，门槛比触发更严）
+            //   2) ICP 残差均值 <= recover_residual_max（地图一致，避免错位地图的「假高 inlier」）
+            //   两者必须同时满足才算「健康帧」，连续 recover_consecutive 帧才解除软发散。
+            //   为什么需要 #2：飞机在软发散期间可能漂到了新位置，点云回来时若 ICP 把新观测错配到
+            //   冻结的旧地图上，effect_feat_num 也可能很高，但匹配残差会显著大于平时（几 cm vs <1cm）。
+            const bool eff_ok = (effect_feat_num_ >= div_recover_eff_pts_);
+            const bool resid_ok = (residual_mean > 0.0 && residual_mean <= div_recover_residual_max_);
+            if (eff_ok && resid_ok) {
+                ++high_eff_consecutive_;
+                if (high_eff_consecutive_ >= div_recover_consecutive_) {
+                    soft_diverged_ = false;
+                    high_eff_consecutive_ = 0;
+                    soft_diverged_age_ = 0;
+                    LOG(WARNING) << "[divergence] LIO SOFT-RECOVERED after "
+                                 << div_recover_consecutive_ << " healthy frames"
+                                 << " (eff=" << effect_feat_num_ << ", resid=" << residual_mean
+                                 << ") -> resume publishing & map updates";
+                }
+            } else {
+                // 任一指标不达标都视为「未恢复」，归零恢复计数；防止「3 帧好 + 1 帧坏 + 3 帧好」抖动通过
+                if (!eff_ok || residual_mean > div_recover_residual_max_) {
+                    high_eff_consecutive_ = 0;
+                }
+            }
+        }
     }
 
-    if (hard_fail) {
-        diverged_ = true;
-        LOG(ERROR) << "[divergence] LIO marked DIVERGED, action="
-                   << (divergence_action_ == DivergenceAction::kStopPub ? "stop_pub" : "warn")
-                   << " (sticky; restart node to clear)";
+    // 软发散兜底：长时间卡住（含灰区死锁、残差长期偏大）→ 升级硬发散，让外层守护节点重启 LIO
+    if (soft_diverged_) {
+        ++soft_diverged_age_;
+        if (soft_diverged_age_ >= div_soft_timeout_consecutive_) {
+            hard_diverged_ = true;
+            LOG(ERROR) << "[divergence] SOFT divergence timed out after " << soft_diverged_age_
+                       << " frames without recovery -> escalate to HARD-DIVERGED (sticky; restart node)";
+        }
     }
-    return hard_fail;
 }
 
 // 用旋转向量 phi（rad）构造对应单位四元数 dq = Exp(phi)；小角度时退化为线性近似避免数值损失
@@ -902,9 +992,9 @@ static inline Eigen::Quaterniond ExpQuat(const Eigen::Vector3d &phi) {
 }
 
 void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg) {
-    // APEX：发散且动作为 stop_pub → 高频里程计与主里程计同步静默
-    // 注意 diverged_ 由 LiDAR 帧路径写、IMU 帧路径只读，单线程 spin 下无需加锁
-    if (diverged_ && divergence_action_ == DivergenceAction::kStopPub) {
+    // APEX：任一档发散且动作为 stop_pub → 高频里程计与主里程计同步静默
+    // 注意 soft_diverged_ / hard_diverged_ 由 LiDAR 帧路径写、IMU 帧路径只读，单线程 spin 下无需加锁
+    if (IsDiverged() && divergence_action_ == DivergenceAction::kStopPub) {
         return;
     }
 

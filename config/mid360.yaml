@@ -76,7 +76,33 @@ divergence:
     action: "warn"            # "warn"：仅打 ERROR 日志，照常发布（默认，最保守）
                               # "stop_pub"：发散后停发 /Odometry 与 /Odometry_imu，
                               #            让 PX4 自己回退到 IMU 推算。等你对阈值有信心后再开
-    vel_max: 30.0             # m/s。超过视为速度爆掉（地面机器人调到 5~10 即可）
-    pos_cov_max: 1.0          # m。EKF 给出的位置 1-sigma 超过此值视为发散
-    min_eff_pts: 50           # 单帧低于此为"软问题"，开始计数
-    min_eff_consecutive: 10   # 软问题连续 N 帧（≈0.5s @ 20Hz）才正式判发散
+
+    # ----- 硬发散（sticky，必须重启节点）-----
+    # 触发条件：状态已被破坏，无法靠自己恢复
+    vel_max: 30.0             # m/s。EKF 速度超过此值视为状态爆（地面机器人调到 5~10 即可）
+    pos_cov_max: 1.0          # m。EKF 位置 1-sigma 超过此值视为协方差爆
+
+    # ----- 软发散（自动恢复，专门处理短暂遮挡 / 长走廊）-----
+    # 触发：连续 min_eff_consecutive 帧 effect_feat_num < min_eff_pts
+    # 恢复：连续 recover_consecutive 帧 **同时满足** effect_feat_num >= recover_eff_pts
+    #       且 ICP 残差均值 <= recover_residual_max（v1.2 新增的安全门）
+    # 兜底：若软发散持续 soft_timeout_consecutive 帧仍未恢复 → 升级为硬发散（防止灰区死锁）
+    # 注意 recover_eff_pts 必须 >= min_eff_pts（恢复门槛比触发门槛严格），否则会在阈值附近反复抖动
+    # stop_pub 模式下，软发散期间 LIO 会冻结地图增量（不写 iVox），避免「用漂移 state 污染地图」
+    #
+    # APEX v1.2 重要安全总开关 ↓
+    # soft_recovery_en=false → 软发散立即升级硬发散（行为完全等同 v1.0/v1.1，sticky 不可恢复）
+    # soft_recovery_en=true  → 启用本节定义的双门槛恢复机制（默认；调好阈值后再开）
+    # 首飞 / 调试新平台时建议 false，确认阈值合理后再切 true
+    soft_recovery_en: true
+    min_eff_pts: 50              # 触发下限
+    min_eff_consecutive: 10      # ≈0.5s @ 20Hz LiDAR
+    recover_eff_pts: 100         # 恢复需要的有效点下限。≈触发阈值的 2 倍，给环境一个稳定窗口
+    recover_consecutive: 20      # 连续 N 帧（≈1s @ 20Hz）恢复才解除软发散，避免短暂高峰误判
+    soft_timeout_consecutive: 600  # ≈30s @ 20Hz；软发散卡这么久仍未恢复就升级硬发散，等外层守护重启
+    # APEX v1.2 安全加固：恢复时 ICP 残差均值上限（米）
+    # 仅 effect_feat_num 多并不能代表 ICP 真的"贴上"了地图——飞机若在软发散期间漂到了
+    # 新位置，错位地图也可能给出大量"虚假 inlier"。残差均值若超过此阈值就视为未恢复，
+    # 直到 PX4 接管 / 飞手干预 / 软发散超时升级为硬发散。
+    # 正常贴地飞行 ICP 残差通常 1~3 cm；保守取 5 cm。环境点云稀疏可放宽到 8~10 cm。
+    recover_residual_max: 0.05

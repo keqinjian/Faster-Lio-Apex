@@ -221,15 +221,34 @@ class LaserMapping {
 
     bool divergence_check_en_ = false;             // YAML：divergence/enable
     DivergenceAction divergence_action_ = DivergenceAction::kWarn;  // YAML：divergence/action
-    double div_vel_max_ = 30.0;                    // YAML：divergence/vel_max（m/s），超此值视为发散
-    double div_pos_cov_max_ = 1.0;                 // YAML：divergence/pos_cov_max（m），位置标准差超此视为发散
-    int div_min_eff_pts_ = 50;                     // YAML：divergence/min_eff_pts，单帧有效点低于此为"软"问题
-    int div_min_eff_consecutive_ = 10;             // YAML：divergence/min_eff_consecutive，软问题持续 N 帧才算发散
-    int low_eff_consecutive_ = 0;                  // 计数器
-    bool diverged_ = false;                        // 一旦置 true 永不自动恢复，需重启节点（飞行安全）
+    double div_vel_max_ = 30.0;                    // YAML：divergence/vel_max（m/s），超此值视为硬发散
+    double div_pos_cov_max_ = 1.0;                 // YAML：divergence/pos_cov_max（m），位置 1σ 超此视为硬发散
+    int div_min_eff_pts_ = 50;                     // YAML：divergence/min_eff_pts，单帧有效点低于此 → 进入软发散累积
+    int div_min_eff_consecutive_ = 10;             // YAML：divergence/min_eff_consecutive，软发散触发阈值（帧）
+    bool div_soft_recovery_en_ = true;             // YAML：divergence/soft_recovery_en；
+                                                   // true=v1.2 行为（软发散可自动恢复），false=v1.0 行为（任何发散都 sticky）
+                                                   // 极保守用户/首飞建议 false；调好阈值后再开 true
+    int div_recover_eff_pts_ = 100;                // YAML：divergence/recover_eff_pts，恢复需要的有效点下限（>= 触发阈值）
+    int div_recover_consecutive_ = 20;             // YAML：divergence/recover_consecutive，恢复需要连续正常帧数
+    int div_soft_timeout_consecutive_ = 600;       // YAML：divergence/soft_timeout_consecutive，软发散持续 N 帧未恢复 → 升级硬发散
+    double div_recover_residual_max_ = 0.05;       // YAML：divergence/recover_residual_max（m）；恢复时单帧 ICP 残差均值上限。
+                                                   // 防止「错位地图给出的高有效点匹配」假装恢复——这是 v1.2 相对 v1.0/v1.1 必须补上的安全门
 
-    /// APEX：每帧 EKF 更新后调用；返回 true 表示 *本帧* 检测到发散（diverged_ 一旦置位永不自动清除）
-    bool CheckAndUpdateDivergence();
+    int low_eff_consecutive_ = 0;                  // 软发散计数器（连续低 eff_pts 帧数）
+    int high_eff_consecutive_ = 0;                 // 恢复计数器（连续高 eff_pts 帧数）
+    int soft_diverged_age_ = 0;                    // 软发散持续帧数（用于 timeout 升级到硬发散）
+
+    // ----- 双档发散标志 -----
+    // soft_diverged_：仅 effect_feat_num 持续过低导致；状态未必被污染，可在点云恢复后清除。
+    // hard_diverged_：NaN / vel 爆 / P 爆，状态已被破坏；sticky，必须重启节点。
+    bool soft_diverged_ = false;
+    bool hard_diverged_ = false;
+
+    /// APEX：聚合判定 —— 任一档发散都视为 "当前不该发布"
+    bool IsDiverged() const { return soft_diverged_ || hard_diverged_; }
+
+    /// APEX：每帧 EKF 更新后调用；负责双档发散检测与软发散自动恢复
+    void CheckAndUpdateDivergence();
 };
 
 }  // namespace faster_lio
