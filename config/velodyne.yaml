@@ -33,8 +33,8 @@ publish:
 path_save_en: true                 # 保存轨迹，用于精度计算和比较
 
 pcd_save:
-  pcd_save_en: true
-  interval: -1                 # how many LiDAR frames saved in each pcd file;
+  pcd_save_en: false
+  interval: 100                # how many LiDAR frames saved in each pcd file;
   # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
 
 feature_extract_enable: false

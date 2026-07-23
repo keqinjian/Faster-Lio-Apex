@@ -294,13 +294,14 @@ void LaserMapping::ObsModel(state_ikfom &s, esekfom::dyn_share_datastruct<double
 
 要点：
 1. **点到面 ICP** 作为观测：在 iVox 里查 5 近邻 → 估计平面 → 计算点到面距离 `pd2`。
-2. 所有 per-point 计算都用 `std::execution::par_unseq` 并行，这是 Faster-LIO 加速的重要来源之一（需要 TBB）。
+2. `ObsModel` 的 per-point 纯读查询/独立下标写使用 `std::execution::par_unseq` 并行；
+   会修改共享地图容器的路径保持顺序执行。
 3. `H_x` 维度 `(effect_feat_num, 12)`，对应 15 维误差状态中 [pos, rot, R_L_I, t_L_I] 的雅可比（剩余维度为 0，被 IKFoM 内部扩展）。
 
 ### 3.6 `MapIncremental()` —— 只把"需要"的点写入地图
 
 ```508:566:src/laser_mapping.cc
-std::for_each(std::execution::unseq, index.begin(), index.end(), [&](const size_t &i) {
+for (const size_t &i : index) {
     PointBodyToWorld(&scan_down_body_->points[i], &scan_down_world_->points[i]);
     PointType &point_world = scan_down_world_->points[i];
 
@@ -313,7 +314,7 @@ std::for_each(std::execution::unseq, index.begin(), index.end(), [&](const size_
         // 最近点远离中心 => 当前点应直接加入
         if (fabs(dis_2_center.x()) > 0.5 * filter_size_map_min_ && ...) {
             point_no_need_downsample.emplace_back(point_world);
-            return;
+            continue;
         }
         // 否则比较距离，更接近体素中心才加入
         bool need_add = true;
@@ -327,7 +328,7 @@ std::for_each(std::execution::unseq, index.begin(), index.end(), [&](const size_
     } else {
         points_to_add.emplace_back(point_world);
     }
-});
+}
 
 ivox_->AddPoints(points_to_add);
 ivox_->AddPoints(point_no_need_downsample);
@@ -366,7 +367,7 @@ std::vector<KeyType> nearby_grids_;                    // nearbys
 ### 4.2 插入 `AddPoints`
 
 ```257:281:include/ivox3d/ivox3d.h
-std::for_each(std::execution::unseq, points_to_add.begin(), points_to_add.end(), [this](const auto& pt) {
+for (const auto& pt : points_to_add) {
     auto key = Pos2Grid(ToEigen<float, dim>(pt));
 
     auto iter = grids_map_.find(key);
@@ -386,8 +387,11 @@ std::for_each(std::execution::unseq, points_to_add.begin(), points_to_add.end(),
         grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
         grids_map_[key] = grids_cache_.begin();
     }
-});
+}
 ```
+
+插入会同时修改哈希表、LRU 链表和 voxel 内点容器，因此必须顺序执行；旧版 `unseq`
+允许迭代交错，属于未定义行为。并行加速仅保留在无写图重叠的查询阶段。
 
 ### 4.3 KNN 查询 `GetClosestPoint`
 

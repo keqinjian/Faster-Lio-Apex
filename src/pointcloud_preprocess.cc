@@ -1,6 +1,7 @@
 #include "pointcloud_preprocess.h"
 
 #include <glog/logging.h>
+#include <algorithm>
 #include <cmath>  // APEX：Avia/Livox 盲区判断使用 std::abs(float)
 #include <execution>
 
@@ -13,11 +14,22 @@ void PointCloudPreprocess::Set(LidarType lid_type, double bld, int pfilt_num) {
 }
 
 void PointCloudPreprocess::Process(const livox_ros_driver::CustomMsg::ConstPtr &msg, PointCloudType::Ptr &pcl_out) {
+    if (point_filter_num_ <= 0 || num_scans_ <= 0) {
+        LOG(ERROR) << "Invalid preprocess parameters: point_filter_num and scan_line must be positive";
+        pcl_out->clear();
+        return;
+    }
     AviaHandler(msg);
     *pcl_out = cloud_out_;
 }
 
 void PointCloudPreprocess::Process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudType::Ptr &pcl_out) {
+    cloud_out_.clear();
+    if (point_filter_num_ <= 0 || num_scans_ <= 0) {
+        LOG(ERROR) << "Invalid preprocess parameters: point_filter_num and scan_line must be positive";
+        pcl_out->clear();
+        return;
+    }
     switch (lidar_type_) {
         case LidarType::OUST64:
             Oust64Handler(msg);
@@ -46,7 +58,7 @@ void PointCloudPreprocess::Process(const sensor_msgs::PointCloud2::ConstPtr &msg
 void PointCloudPreprocess::AviaHandler(const livox_ros_driver::CustomMsg::ConstPtr &msg) {
     cloud_out_.clear();
     cloud_full_.clear();
-    int plsize = msg->point_num;
+    const int plsize = static_cast<int>(std::min<std::size_t>(msg->point_num, msg->points.size()));
 
     // APEX 修复：点数为 0 或 1 时 plsize-1 无符号下溢、且并行循环会越界，直接丢弃本帧
     if (plsize < 2) {
@@ -64,7 +76,9 @@ void PointCloudPreprocess::AviaHandler(const livox_ros_driver::CustomMsg::ConstP
 
     std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const uint &i) {
         if ((msg->points[i].line < num_scans_) &&
-            ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00)) {
+            ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00) &&
+            std::isfinite(msg->points[i].x) && std::isfinite(msg->points[i].y) &&
+            std::isfinite(msg->points[i].z)) {
             if (i % point_filter_num_ == 0) {
                 cloud_full_[i].x = msg->points[i].x;
                 cloud_full_[i].y = msg->points[i].y;
@@ -105,6 +119,11 @@ void PointCloudPreprocess::Oust64Handler(const sensor_msgs::PointCloud2::ConstPt
 
     for (int i = 0; i < pl_orig.points.size(); i++) {
         if (i % point_filter_num_ != 0) continue;
+        if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+            !std::isfinite(pl_orig.points[i].z) || !std::isfinite(pl_orig.points[i].intensity) ||
+            pl_orig.points[i].ring >= num_scans_) {
+            continue;
+        }
 
         double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
                        pl_orig.points[i].z * pl_orig.points[i].z;
@@ -134,6 +153,9 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::PointCloud2::Const
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
     cloud_out_.reserve(plsize);
+    if (plsize == 0) {
+        return;
+    }
 
     /*** These variables only works when no point timestamps given ***/
     double omega_l = 3.61;  // scan angular velocity
@@ -143,22 +165,15 @@ void PointCloudPreprocess::VelodyneHandler(const sensor_msgs::PointCloud2::Const
     std::vector<float> time_last(num_scans_, 0.0);  // last offset time
     /*****************************************************************/
 
-    if (pl_orig.points[plsize - 1].time > 0) {
-        given_offset_time_ = true;
-    } else {
-        given_offset_time_ = false;
-        double yaw_first = atan2(pl_orig.points[0].y, pl_orig.points[0].x) * 57.29578;
-        double yaw_end = yaw_first;
-        int layer_first = pl_orig.points[0].ring;
-        for (uint i = plsize - 1; i > 0; i--) {
-            if (pl_orig.points[i].ring == layer_first) {
-                yaw_end = atan2(pl_orig.points[i].y, pl_orig.points[i].x) * 57.29578;
-                break;
-            }
-        }
-    }
+    given_offset_time_ = std::isfinite(pl_orig.points[plsize - 1].time) &&
+                         pl_orig.points[plsize - 1].time > 0;
 
     for (int i = 0; i < plsize; i++) {
+        if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+            !std::isfinite(pl_orig.points[i].z) || !std::isfinite(pl_orig.points[i].intensity) ||
+            !std::isfinite(pl_orig.points[i].time) || pl_orig.points[i].ring >= num_scans_) {
+            continue;
+        }
         PointType added_pt;
 
         added_pt.normal_x = 0;
@@ -212,6 +227,9 @@ void PointCloudPreprocess::HesaiHandler(const sensor_msgs::PointCloud2::ConstPtr
     pcl::fromROSMsg(*msg, pl_orig);
     int plsize = pl_orig.points.size();
     cloud_out_.reserve(plsize);
+    if (plsize == 0) {
+        return;
+    }
 
     /*** These variables only works when no point timestamps given ***/
     double omega_l = 3.61;  // scan angular velocity
@@ -221,24 +239,28 @@ void PointCloudPreprocess::HesaiHandler(const sensor_msgs::PointCloud2::ConstPtr
     std::vector<float> time_last(num_scans_, 0.0);  // last offset time
     /*****************************************************************/
 
-    if (pl_orig.points[plsize - 1].timestamp > 0) {
-        given_offset_time_ = true;
-    } else {
-        given_offset_time_ = false;
-        double yaw_first = atan2(pl_orig.points[0].y, pl_orig.points[0].x) * 57.29578;
-        double yaw_end = yaw_first;
-        int layer_first = pl_orig.points[0].ring;
-        for (uint i = plsize - 1; i > 0; i--) {
-            if (pl_orig.points[i].ring == layer_first) {
-                yaw_end = atan2(pl_orig.points[i].y, pl_orig.points[i].x) * 57.29578;
-                break;
-            }
+    given_offset_time_ = std::isfinite(pl_orig.points[plsize - 1].timestamp) &&
+                         pl_orig.points[plsize - 1].timestamp > 0;
+
+    double time_head = 0.0;
+    bool found_finite_time = false;
+    for (const auto &point : pl_orig.points) {
+        if (std::isfinite(point.timestamp)) {
+            time_head = point.timestamp;
+            found_finite_time = true;
+            break;
         }
     }
-
-    double time_head = pl_orig.points[0].timestamp;
+    if (!found_finite_time) {
+        return;
+    }
 
     for (int i = 0; i < plsize; i++) {
+        if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
+            !std::isfinite(pl_orig.points[i].z) || !std::isfinite(pl_orig.points[i].intensity) ||
+            !std::isfinite(pl_orig.points[i].timestamp) || pl_orig.points[i].ring >= num_scans_) {
+            continue;
+        }
         PointType added_pt;
 
         added_pt.normal_x = 0;
@@ -306,18 +328,35 @@ void PointCloudPreprocess::LivoxHandler(const sensor_msgs::PointCloud2::ConstPtr
         index[i] = i + 1;  // 从1开始
     }
 
-    double timebase = pl_orig.points[0].timestamp;
+    double timebase = 0.0;
+    bool found_finite_time = false;
+    for (const auto &point : pl_orig.points) {
+        if (std::isfinite(point.timestamp)) {
+            timebase = point.timestamp;
+            found_finite_time = true;
+            break;
+        }
+    }
+    if (!found_finite_time) {
+        return;
+    }
 
     std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const uint &i) {
         if ((pl_orig.points[i].line < num_scans_) &&
-            ((pl_orig.points[i].tag & 0x30) == 0x10 || (pl_orig.points[i].tag & 0x30) == 0x00)) {
+            ((pl_orig.points[i].tag & 0x30) == 0x10 || (pl_orig.points[i].tag & 0x30) == 0x00) &&
+            std::isfinite(pl_orig.points[i].x) && std::isfinite(pl_orig.points[i].y) &&
+            std::isfinite(pl_orig.points[i].z) && std::isfinite(pl_orig.points[i].timestamp)) {
             if (i % point_filter_num_ == 0) {
+                const double relative_time = pl_orig.points[i].timestamp - timebase;
+                if (!std::isfinite(relative_time)) {
+                    return;
+                }
                 cloud_full_[i].x = pl_orig.points[i].x;
                 cloud_full_[i].y = pl_orig.points[i].y;
                 cloud_full_[i].z = pl_orig.points[i].z;
                 cloud_full_[i].intensity = pl_orig.points[i].intensity;
                 cloud_full_[i].curvature =
-                    static_cast<float>(pl_orig.points[i].timestamp - timebase) / static_cast<float>(1000000);
+                    static_cast<float>(relative_time) / static_cast<float>(1000000);
                 // curvature 为相对 timebase 的时间（ms）
                 // APEX：邻点与 blind 逻辑同 AviaHandler（读 pl_orig、括号分组）
                 const float dx = pl_orig.points[i].x - pl_orig.points[i - 1].x;

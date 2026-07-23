@@ -6,6 +6,8 @@
 #include <pcl/filters/voxel_grid.h>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <std_msgs/Bool.h>
+#include <atomic>
 #include <condition_variable>
 #include <thread>
 
@@ -78,12 +80,23 @@ class LaserMapping {
     /// APEX：发布 nav_msgs/Odometry 到 odom_imu_topic_（twist.linear 为世界系线速度）。
     /// 形参为调用方在持锁内拷贝出的 fast_state_ 快照，避免 publish 的 IO 阻塞 fast_state_mtx_。
     void PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vector3d &pos,
-                            const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel);
+                            const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel,
+                            const Eigen::Matrix<double, 6, 6> &pose_cov,
+                            const Eigen::Matrix<double, 6, 6> &twist_cov);
 
     void SubAndPubToROS(ros::NodeHandle &nh);
+    /// 传感器时间轴发生不可恢复错误时锁定停发；不在飞行中自动重置 EKF/地图。
+    void LatchSensorTimeFault(const char *reason);
+    /// 清空当前同步包，避免旧点云或旧 IMU 被下一帧复用。
+    void ClearCurrentMeasure();
+    /// 失效高频镜像状态；调用方不需要持有 fast_state_mtx_。
+    void InvalidateFastState();
+    /// 将空点云/过少点等早退路径纳入与 No Effective Points 相同的安全计数。
+    void HandleLidarObservationFailure(const char *reason);
 
     bool LoadParams(ros::NodeHandle &nh);
     bool LoadParamsFromYAML(const std::string &yaml);
+    bool ValidateParams() const;
 
     void PrintState(const state_ikfom &s);
 
@@ -98,6 +111,7 @@ class LaserMapping {
     float det_range_ = 300.0f;
     double cube_len_ = 0;
     double filter_size_map_min_ = 0;
+    double filter_size_surf_min_ = 0.5;
     bool localmap_initialized_ = false;
 
     /// params
@@ -116,10 +130,22 @@ class LaserMapping {
     std::vector<float> residuals_;                    // point-to-plane residuals
     std::vector<char> point_selected_surf_;           // selected points
     common::VV4F plane_coef_;                         // plane coeffs
+    /// APEX：逐点匹配结果。并行匹配时每个执行通道只写自己的下标，帧末再顺序汇总，避免共享计数器竞态。
+    enum class MatchStatus : unsigned char {
+        kNoNeighbor = 0,   // iVox 近邻不足
+        kPlaneFail = 1,    // 近邻足够，但无法拟合可靠平面
+        kResidualFail = 2, // 平面成立，但点面残差门限未通过
+        kEffective = 3,    // 最终成为有效点面约束
+    };
+    std::vector<MatchStatus> match_status_;
+    int match_no_neighbor_num_ = 0;
+    int match_plane_fail_num_ = 0;
+    int match_residual_fail_num_ = 0;
 
     /// ros pub and sub stuffs
     ros::Subscriber sub_pcl_;
     ros::Subscriber sub_imu_;
+    ros::Subscriber sub_imu_init_stationary_;
     ros::Publisher pub_laser_cloud_world_;
     ros::Publisher pub_laser_cloud_body_;
     ros::Publisher pub_laser_cloud_effect_world_;
@@ -142,6 +168,10 @@ class LaserMapping {
     double last_timestamp_imu_ = -1.0;
     double first_lidar_time_ = 0.0;
     bool lidar_pushed_ = false;
+    std::atomic<bool> sensor_time_fault_{false};  // IMU/LiDAR 时间回跳后 sticky，重启节点才能清除
+    std::size_t max_lidar_buffer_size_ = 20;
+    std::size_t max_imu_buffer_size_ = 2000;
+    double max_sensor_buffer_age_ = 2.0;
 
     /// statistics and flags ///
     int scan_count_ = 0;
@@ -189,6 +219,8 @@ class LaserMapping {
         Eigen::Vector3d bg = Eigen::Vector3d::Zero();                // 陀螺零偏（LiDAR 更新时从 EKF 快照）
         Eigen::Vector3d ba = Eigen::Vector3d::Zero();                // 加计零偏快照
         Eigen::Vector3d grav = Eigen::Vector3d::Zero();              // EKF 重力（世界系），与 UndistortPcl 一致
+        Eigen::Matrix<double, 6, 6> pose_cov = Eigen::Matrix<double, 6, 6>::Identity();
+        Eigen::Matrix<double, 6, 6> twist_cov = Eigen::Matrix<double, 6, 6>::Identity();
         double time = -1.0;                                          // 记录用时间戳
         bool valid = false;  // EKF 已过 INIT_TIME 且至少 re-anchor 一次后为 true；此前不发布高频里程计
 
@@ -203,9 +235,30 @@ class LaserMapping {
     FastOdomState fast_state_;                    // 镜像状态，不修改 kf_ / state_point_
     std::mutex fast_state_mtx_;                  // 保护 fast_state_（预留多线程 spin；当前顺序 spin 亦无害）
     double last_imu_integrate_time_ = -1.0;     // 上一 IMU 积分时刻，用于 dt；与 lidar_end 对齐防乱序
+    double last_lidar_anchor_time_ = -1.0;      // 最近一次通过健康检查的 LiDAR iEKF anchor 时间
+    double odom_imu_max_anchor_age_ = 0.2;      // 高频里程计允许脱离 LiDAR anchor 的最长时间（秒）
+    bool anchor_timeout_logged_ = false;
 
     bool odom_imu_pub_en_ = false;               // YAML/ROS：publish/odom_imu_pub_en，默认关
     std::string odom_imu_topic_ = "/Odometry_imu";  // YAML/ROS：publish/odom_imu_topic
+    std::string odom_imu_velocity_frame_ = "world"; // 兼容 APEX 既有接口；仅允许 world
+    double odom_imu_pos_cov_floor_ = 1e-4;          // 位置方差下限（m²）
+    double odom_imu_rot_cov_floor_ = 1e-4;          // 姿态方差下限（rad²）
+    double odom_imu_vel_cov_floor_ = 2.5e-3;        // 世界系速度方差下限（(m/s)²）
+    double odom_imu_pos_cov_growth_ = 0.02;         // 脱离 anchor 后位置方差增长率（m²/s）
+    double odom_imu_rot_cov_growth_ = 0.01;         // 姿态方差增长率（rad²/s）
+    double odom_imu_vel_cov_growth_ = 0.05;         // 速度方差增长率（(m/s)²/s）
+    int imu_init_min_samples_ = 200;
+    int imu_init_max_samples_ = 2000;
+    double imu_init_min_duration_sec_ = 1.0;
+    double imu_init_gyr_mean_max_ = 0.15;
+    double imu_init_gyr_std_max_ = 0.02;
+    double imu_init_acc_std_max_ = 0.05;
+    double imu_init_acc_norm_min_ = 8.0;
+    double imu_init_acc_norm_max_ = 12.0;
+    bool imu_init_require_external_stationary_ = false;
+    std::string imu_init_stationary_topic_ = "/faster_lio/imu_init_stationary";
+    double imu_init_stationary_timeout_sec_ = 0.5;
 
     ros::Publisher pub_odom_imu_;                // 高频 nav_msgs/Odometry（默认不写 TF，避免与 /Odometry 冲突）
     nav_msgs::Odometry odom_imu_msg_;
@@ -233,10 +286,14 @@ class LaserMapping {
     int div_soft_timeout_consecutive_ = 600;       // YAML：divergence/soft_timeout_consecutive，软发散持续 N 帧未恢复 → 升级硬发散
     double div_recover_residual_max_ = 0.05;       // YAML：divergence/recover_residual_max（m）；恢复时单帧 ICP 残差均值上限。
                                                    // 防止「错位地图给出的高有效点匹配」假装恢复——这是 v1.2 相对 v1.0/v1.1 必须补上的安全门
+    bool div_fail_stop_en_ = false;                 // YAML：divergence/fail_stop_en；严格失效模式，触发后永久停发
+    double div_startup_grace_sec_ = 3.0;           // YAML：divergence/startup_grace_sec；启动期仅冻坏帧地图，不关断
+    int div_no_effective_consecutive_ = 3;         // YAML：divergence/no_effective_consecutive；连续零有效点触发阈值
 
     int low_eff_consecutive_ = 0;                  // 软发散计数器（连续低 eff_pts 帧数）
     int high_eff_consecutive_ = 0;                 // 恢复计数器（连续高 eff_pts 帧数）
     int soft_diverged_age_ = 0;                    // 软发散持续帧数（用于 timeout 升级到硬发散）
+    int no_effective_consecutive_ = 0;             // 严格模式：启动宽限期后连续 effect_feat_num_ == 0 的帧数
 
     // ----- 双档发散标志 -----
     // soft_diverged_：仅 effect_feat_num 持续过低导致；状态未必被污染，可在点云恢复后清除。
@@ -246,6 +303,13 @@ class LaserMapping {
 
     /// APEX：聚合判定 —— 任一档发散都视为 "当前不该发布"
     bool IsDiverged() const { return soft_diverged_ || hard_diverged_; }
+    /// APEX：统一主里程计、高频里程计与 anchor 的关断条件。
+    /// 严格模式一旦锁定即强制停发，不再受 action=warn 影响。
+    bool ShouldStopOutput() const {
+        return sensor_time_fault_.load() ||
+               (divergence_check_en_ && IsDiverged() &&
+                (div_fail_stop_en_ || divergence_action_ == DivergenceAction::kStopPub));
+    }
 
     /// APEX：每帧 EKF 更新后调用；负责双档发散检测与软发散自动恢复
     void CheckAndUpdateDivergence();

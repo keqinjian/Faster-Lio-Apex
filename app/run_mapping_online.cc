@@ -25,7 +25,10 @@ int main(int argc, char **argv) {
     ros::NodeHandle nh;
 
     auto laser_mapping = std::make_shared<faster_lio::LaserMapping>();
-    laser_mapping->InitROS(nh);
+    if (!laser_mapping->InitROS(nh)) {
+        LOG(ERROR) << "faster_lio initialization failed; refuse to run with unsafe/invalid parameters";
+        return 1;
+    }
 
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);

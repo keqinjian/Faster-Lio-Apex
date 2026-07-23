@@ -1,5 +1,6 @@
 #include <tf/transform_broadcaster.h>
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
 #include <execution>
 #include <fstream>
 
@@ -9,7 +10,10 @@
 namespace faster_lio {
 
 bool LaserMapping::InitROS(ros::NodeHandle &nh) {
-    LoadParams(nh);
+    if (!LoadParams(nh)) {
+        LOG(ERROR) << "Failed to load/validate ROS parameters";
+        return false;
+    }
     SubAndPubToROS(nh);
 
     // localmap init (after LoadParams)
@@ -54,7 +58,6 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     // get params from param server
     int lidar_type, ivox_nearby_type;
     double gyr_cov, acc_cov, b_gyr_cov, b_acc_cov;
-    double filter_size_surf_min;
     common::V3D lidar_T_wrt_IMU;
     common::M3D lidar_R_wrt_IMU;
 
@@ -69,12 +72,20 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     // APEX：是否发布 IMU 速率高频里程计；话题名见 odom_imu_topic（默认 /Odometry_imu，与 /Odometry 并存）
     nh.param<bool>("publish/odom_imu_pub_en", odom_imu_pub_en_, false);
     nh.param<std::string>("publish/odom_imu_topic", odom_imu_topic_, std::string("/Odometry_imu"));
+    nh.param<std::string>("publish/odom_imu_velocity_frame", odom_imu_velocity_frame_, std::string("world"));
+    nh.param<double>("publish/odom_imu_max_anchor_age", odom_imu_max_anchor_age_, 0.2);
+    nh.param<double>("publish/odom_imu_pos_cov_floor", odom_imu_pos_cov_floor_, 1e-4);
+    nh.param<double>("publish/odom_imu_rot_cov_floor", odom_imu_rot_cov_floor_, 1e-4);
+    nh.param<double>("publish/odom_imu_vel_cov_floor", odom_imu_vel_cov_floor_, 2.5e-3);
+    nh.param<double>("publish/odom_imu_pos_cov_growth", odom_imu_pos_cov_growth_, 0.02);
+    nh.param<double>("publish/odom_imu_rot_cov_growth", odom_imu_rot_cov_growth_, 0.01);
+    nh.param<double>("publish/odom_imu_vel_cov_growth", odom_imu_vel_cov_growth_, 0.05);
 
     nh.param<int>("max_iteration", options::NUM_MAX_ITERATIONS, 4);
     nh.param<float>("esti_plane_threshold", options::ESTI_PLANE_THRESHOLD, 0.1);
     nh.param<std::string>("map_file_path", map_file_path_, "");
     nh.param<bool>("common/time_sync_en", time_sync_en_, false);
-    nh.param<double>("filter_size_surf", filter_size_surf_min, 0.5);
+    nh.param<double>("filter_size_surf", filter_size_surf_min_, 0.5);
     nh.param<double>("filter_size_map", filter_size_map_min_, 0.0);
     nh.param<double>("cube_side_length", cube_len_, 200);
     nh.param<float>("mapping/det_range", det_range_, 300.f);
@@ -94,22 +105,54 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     nh.param<int>("pcd_save/interval", pcd_save_interval_, -1);
     nh.param<std::vector<double>>("mapping/extrinsic_T", extrinT_, std::vector<double>());
     nh.param<std::vector<double>>("mapping/extrinsic_R", extrinR_, std::vector<double>());
+    nh.param<int>("imu_init/min_samples", imu_init_min_samples_, 200);
+    nh.param<int>("imu_init/max_samples", imu_init_max_samples_, 2000);
+    nh.param<double>("imu_init/min_duration_sec", imu_init_min_duration_sec_, 1.0);
+    nh.param<double>("imu_init/gyr_mean_max", imu_init_gyr_mean_max_, 0.15);
+    nh.param<double>("imu_init/gyr_std_max", imu_init_gyr_std_max_, 0.02);
+    nh.param<double>("imu_init/acc_std_max", imu_init_acc_std_max_, 0.05);
+    nh.param<double>("imu_init/acc_norm_min", imu_init_acc_norm_min_, 8.0);
+    nh.param<double>("imu_init/acc_norm_max", imu_init_acc_norm_max_, 12.0);
+    // 在线安全默认 fail-closed：没有外部“未解锁且已着陆”确认就不初始化。
+    nh.param<bool>("imu_init/require_external_stationary", imu_init_require_external_stationary_, true);
+    nh.param<std::string>("imu_init/stationary_topic", imu_init_stationary_topic_,
+                          std::string("/faster_lio/imu_init_stationary"));
+    nh.param<double>("imu_init/stationary_timeout_sec", imu_init_stationary_timeout_sec_, 0.5);
+    int max_lidar_buffer_size = static_cast<int>(max_lidar_buffer_size_);
+    int max_imu_buffer_size = static_cast<int>(max_imu_buffer_size_);
+    nh.param<int>("common/max_lidar_buffer_size", max_lidar_buffer_size, max_lidar_buffer_size);
+    nh.param<int>("common/max_imu_buffer_size", max_imu_buffer_size, max_imu_buffer_size);
+    nh.param<double>("common/max_sensor_buffer_age", max_sensor_buffer_age_, 2.0);
+    if (max_lidar_buffer_size <= 0 || max_imu_buffer_size <= 0) {
+        LOG(ERROR) << "common sensor buffer sizes must be positive";
+        return false;
+    }
+    max_lidar_buffer_size_ = static_cast<std::size_t>(max_lidar_buffer_size);
+    max_imu_buffer_size_ = static_cast<std::size_t>(max_imu_buffer_size);
 
     nh.param<float>("ivox_grid_resolution", ivox_options_.resolution_, 0.2);
     nh.param<int>("ivox_nearby_type", ivox_nearby_type, 18);
     // APEX：iVox 体素 LRU 上限（机载长时可显式调小防 OOM）；未配置则沿用 ivox 库默认 1e6
     int ivox_capacity = static_cast<int>(ivox_options_.capacity_);
     nh.param<int>("ivox_capacity", ivox_capacity, ivox_capacity);
-    if (ivox_capacity > 0) {
-        ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
+    if (ivox_capacity <= 0) {
+        LOG(ERROR) << "ivox_capacity must be positive";
+        return false;
     }
+    ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
 
     // APEX：发散检测开关与阈值；默认关闭以保持向后兼容
     nh.param<bool>("divergence/enable", divergence_check_en_, false);
     std::string divergence_action_str;
     nh.param<std::string>("divergence/action", divergence_action_str, std::string("warn"));
-    divergence_action_ =
-        (divergence_action_str == "stop_pub") ? DivergenceAction::kStopPub : DivergenceAction::kWarn;
+    if (divergence_action_str == "stop_pub") {
+        divergence_action_ = DivergenceAction::kStopPub;
+    } else if (divergence_action_str == "warn") {
+        divergence_action_ = DivergenceAction::kWarn;
+    } else {
+        LOG(ERROR) << "divergence/action must be 'warn' or 'stop_pub', got: " << divergence_action_str;
+        return false;
+    }
     nh.param<double>("divergence/vel_max", div_vel_max_, 30.0);
     nh.param<double>("divergence/pos_cov_max", div_pos_cov_max_, 1.0);
     nh.param<int>("divergence/min_eff_pts", div_min_eff_pts_, 50);
@@ -122,11 +165,10 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     nh.param<int>("divergence/soft_timeout_consecutive", div_soft_timeout_consecutive_, 600);
     // APEX v1.2 安全加固：恢复时同时校验 ICP 残差均值（防错位地图假恢复）
     nh.param<double>("divergence/recover_residual_max", div_recover_residual_max_, 0.05);
-    if (div_recover_eff_pts_ < div_min_eff_pts_) {
-        LOG(WARNING) << "[divergence] recover_eff_pts (" << div_recover_eff_pts_
-                     << ") < min_eff_pts (" << div_min_eff_pts_ << "), forcing equal to avoid hysteresis loop";
-        div_recover_eff_pts_ = div_min_eff_pts_;
-    }
+    // APEX：严格失效模式。开启后，启动宽限期结束后的连续零有效点或持续低有效点会永久关断输出。
+    nh.param<bool>("divergence/fail_stop_en", div_fail_stop_en_, false);
+    nh.param<double>("divergence/startup_grace_sec", div_startup_grace_sec_, 3.0);
+    nh.param<int>("divergence/no_effective_consecutive", div_no_effective_consecutive_, 3);
 
     LOG(INFO) << "lidar_type " << lidar_type;
     if (lidar_type == 1) {
@@ -161,14 +203,24 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     } else if (ivox_nearby_type == 26) {
         ivox_options_.nearby_type_ = IVoxType::NearbyType::NEARBY26;
     } else {
-        LOG(WARNING) << "unknown ivox_nearby_type, use NEARBY18";
-        ivox_options_.nearby_type_ = IVoxType::NearbyType::NEARBY18;
+        LOG(ERROR) << "ivox_nearby_type must be one of 0, 6, 18, 26";
+        return false;
     }
 
+    if (!std::isfinite(gyr_cov) || gyr_cov < 0.0 ||
+        !std::isfinite(acc_cov) || acc_cov < 0.0 ||
+        !std::isfinite(b_gyr_cov) || b_gyr_cov < 0.0 ||
+        !std::isfinite(b_acc_cov) || b_acc_cov < 0.0) {
+        LOG(ERROR) << "mapping IMU covariance parameters must be finite and non-negative";
+        return false;
+    }
+    if (!ValidateParams()) {
+        return false;
+    }
     path_.header.stamp = ros::Time::now();
     path_.header.frame_id = tf_world_frame_;
 
-    voxel_scan_.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
+    voxel_scan_.setLeafSize(filter_size_surf_min_, filter_size_surf_min_, filter_size_surf_min_);
 
     lidar_T_wrt_IMU = common::VecFromArray<double>(extrinT_);
     lidar_R_wrt_IMU = common::MatFromArray<double>(extrinR_);
@@ -178,6 +230,15 @@ bool LaserMapping::LoadParams(ros::NodeHandle &nh) {
     p_imu_->SetAccCov(common::V3D(acc_cov, acc_cov, acc_cov));
     p_imu_->SetGyrBiasCov(common::V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));
     p_imu_->SetAccBiasCov(common::V3D(b_acc_cov, b_acc_cov, b_acc_cov));
+    p_imu_->SetInitMinSamples(imu_init_min_samples_);
+    p_imu_->SetInitMaxSamples(imu_init_max_samples_);
+    p_imu_->SetInitMinDuration(imu_init_min_duration_sec_);
+    p_imu_->SetInitGyrMeanMax(imu_init_gyr_mean_max_);
+    p_imu_->SetInitGyrStdMax(imu_init_gyr_std_max_);
+    p_imu_->SetInitAccStdMax(imu_init_acc_std_max_);
+    p_imu_->SetInitAccNormRange(imu_init_acc_norm_min_, imu_init_acc_norm_max_);
+    p_imu_->SetExternalStationaryRequired(imu_init_require_external_stationary_);
+    p_imu_->SetExternalStationaryTimeout(imu_init_stationary_timeout_sec_);
     return true;
 }
 
@@ -185,12 +246,11 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
     // get params from yaml
     int lidar_type, ivox_nearby_type;
     double gyr_cov, acc_cov, b_gyr_cov, b_acc_cov;
-    double filter_size_surf_min;
     common::V3D lidar_T_wrt_IMU;
     common::M3D lidar_R_wrt_IMU;
 
-    auto yaml = YAML::LoadFile(yaml_file);
     try {
+        auto yaml = YAML::LoadFile(yaml_file);
         path_pub_en_ = yaml["publish"]["path_publish_en"].as<bool>();
         scan_pub_en_ = yaml["publish"]["scan_publish_en"].as<bool>();
         dense_pub_en_ = yaml["publish"]["dense_publish_en"].as<bool>();
@@ -205,13 +265,29 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         if (yaml["publish"]["odom_imu_topic"]) {
             odom_imu_topic_ = yaml["publish"]["odom_imu_topic"].as<std::string>();
         }
+        if (yaml["publish"]["odom_imu_velocity_frame"])
+            odom_imu_velocity_frame_ = yaml["publish"]["odom_imu_velocity_frame"].as<std::string>();
+        if (yaml["publish"]["odom_imu_max_anchor_age"])
+            odom_imu_max_anchor_age_ = yaml["publish"]["odom_imu_max_anchor_age"].as<double>();
+        if (yaml["publish"]["odom_imu_pos_cov_floor"])
+            odom_imu_pos_cov_floor_ = yaml["publish"]["odom_imu_pos_cov_floor"].as<double>();
+        if (yaml["publish"]["odom_imu_rot_cov_floor"])
+            odom_imu_rot_cov_floor_ = yaml["publish"]["odom_imu_rot_cov_floor"].as<double>();
+        if (yaml["publish"]["odom_imu_vel_cov_floor"])
+            odom_imu_vel_cov_floor_ = yaml["publish"]["odom_imu_vel_cov_floor"].as<double>();
+        if (yaml["publish"]["odom_imu_pos_cov_growth"])
+            odom_imu_pos_cov_growth_ = yaml["publish"]["odom_imu_pos_cov_growth"].as<double>();
+        if (yaml["publish"]["odom_imu_rot_cov_growth"])
+            odom_imu_rot_cov_growth_ = yaml["publish"]["odom_imu_rot_cov_growth"].as<double>();
+        if (yaml["publish"]["odom_imu_vel_cov_growth"])
+            odom_imu_vel_cov_growth_ = yaml["publish"]["odom_imu_vel_cov_growth"].as<double>();
         path_save_en_ = yaml["path_save_en"].as<bool>();
 
         options::NUM_MAX_ITERATIONS = yaml["max_iteration"].as<int>();
         options::ESTI_PLANE_THRESHOLD = yaml["esti_plane_threshold"].as<float>();
         time_sync_en_ = yaml["common"]["time_sync_en"].as<bool>();
 
-        filter_size_surf_min = yaml["filter_size_surf"].as<float>();
+        filter_size_surf_min_ = yaml["filter_size_surf"].as<float>();
         filter_size_map_min_ = yaml["filter_size_map"].as<float>();
         cube_len_ = yaml["cube_side_length"].as<int>();
         det_range_ = yaml["mapping"]["det_range"].as<float>();
@@ -230,6 +306,41 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         pcd_save_interval_ = yaml["pcd_save"]["interval"].as<int>();
         extrinT_ = yaml["mapping"]["extrinsic_T"].as<std::vector<double>>();
         extrinR_ = yaml["mapping"]["extrinsic_R"].as<std::vector<double>>();
+        if (yaml["imu_init"]) {
+            const auto &init = yaml["imu_init"];
+            if (init["min_samples"]) imu_init_min_samples_ = init["min_samples"].as<int>();
+            if (init["max_samples"]) imu_init_max_samples_ = init["max_samples"].as<int>();
+            if (init["min_duration_sec"]) imu_init_min_duration_sec_ = init["min_duration_sec"].as<double>();
+            if (init["gyr_mean_max"]) imu_init_gyr_mean_max_ = init["gyr_mean_max"].as<double>();
+            if (init["gyr_std_max"]) imu_init_gyr_std_max_ = init["gyr_std_max"].as<double>();
+            if (init["acc_std_max"]) imu_init_acc_std_max_ = init["acc_std_max"].as<double>();
+            if (init["acc_norm_min"]) imu_init_acc_norm_min_ = init["acc_norm_min"].as<double>();
+            if (init["acc_norm_max"]) imu_init_acc_norm_max_ = init["acc_norm_max"].as<double>();
+            if (init["require_external_stationary"])
+                imu_init_require_external_stationary_ = init["require_external_stationary"].as<bool>();
+            if (init["stationary_topic"])
+                imu_init_stationary_topic_ = init["stationary_topic"].as<std::string>();
+            if (init["stationary_timeout_sec"])
+                imu_init_stationary_timeout_sec_ = init["stationary_timeout_sec"].as<double>();
+        }
+        if (yaml["common"]["max_lidar_buffer_size"]) {
+            const int value = yaml["common"]["max_lidar_buffer_size"].as<int>();
+            if (value <= 0) {
+                LOG(ERROR) << "common/max_lidar_buffer_size must be positive";
+                return false;
+            }
+            max_lidar_buffer_size_ = static_cast<std::size_t>(value);
+        }
+        if (yaml["common"]["max_imu_buffer_size"]) {
+            const int value = yaml["common"]["max_imu_buffer_size"].as<int>();
+            if (value <= 0) {
+                LOG(ERROR) << "common/max_imu_buffer_size must be positive";
+                return false;
+            }
+            max_imu_buffer_size_ = static_cast<std::size_t>(value);
+        }
+        if (yaml["common"]["max_sensor_buffer_age"])
+            max_sensor_buffer_age_ = yaml["common"]["max_sensor_buffer_age"].as<double>();
 
         // APEX：发散检测段，YAML 无此键时沿用 LoadParams / 构造函数默认值
         if (yaml["divergence"]) {
@@ -237,8 +348,14 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
             if (div["enable"]) divergence_check_en_ = div["enable"].as<bool>();
             if (div["action"]) {
                 const std::string a = div["action"].as<std::string>();
-                divergence_action_ =
-                    (a == "stop_pub") ? DivergenceAction::kStopPub : DivergenceAction::kWarn;
+                if (a == "stop_pub") {
+                    divergence_action_ = DivergenceAction::kStopPub;
+                } else if (a == "warn") {
+                    divergence_action_ = DivergenceAction::kWarn;
+                } else {
+                    LOG(ERROR) << "divergence/action must be 'warn' or 'stop_pub', got: " << a;
+                    return false;
+                }
             }
             if (div["vel_max"]) div_vel_max_ = div["vel_max"].as<double>();
             if (div["pos_cov_max"]) div_pos_cov_max_ = div["pos_cov_max"].as<double>();
@@ -251,9 +368,10 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
                 div_soft_timeout_consecutive_ = div["soft_timeout_consecutive"].as<int>();
             // APEX v1.2 安全加固
             if (div["recover_residual_max"]) div_recover_residual_max_ = div["recover_residual_max"].as<double>();
-            if (div_recover_eff_pts_ < div_min_eff_pts_) {
-                div_recover_eff_pts_ = div_min_eff_pts_;
-            }
+            if (div["fail_stop_en"]) div_fail_stop_en_ = div["fail_stop_en"].as<bool>();
+            if (div["startup_grace_sec"]) div_startup_grace_sec_ = div["startup_grace_sec"].as<double>();
+            if (div["no_effective_consecutive"])
+                div_no_effective_consecutive_ = div["no_effective_consecutive"].as<int>();
         }
 
         ivox_options_.resolution_ = yaml["ivox_grid_resolution"].as<float>();
@@ -261,12 +379,14 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         // APEX：根键 ivox_capacity，与 ROS 参数 ivox_capacity 语义一致
         if (yaml["ivox_capacity"]) {
             const int ivox_capacity = yaml["ivox_capacity"].as<int>();
-            if (ivox_capacity > 0) {
-                ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
+            if (ivox_capacity <= 0) {
+                LOG(ERROR) << "ivox_capacity must be positive";
+                return false;
             }
+            ivox_options_.capacity_ = static_cast<std::size_t>(ivox_capacity);
         }
     } catch (...) {
-        LOG(ERROR) << "bad conversion";
+        LOG(ERROR) << "failed to load YAML or bad conversion: " << yaml_file;
         return false;
     }
 
@@ -303,11 +423,26 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
     } else if (ivox_nearby_type == 26) {
         ivox_options_.nearby_type_ = IVoxType::NearbyType::NEARBY26;
     } else {
-        LOG(WARNING) << "unknown ivox_nearby_type, use NEARBY18";
-        ivox_options_.nearby_type_ = IVoxType::NearbyType::NEARBY18;
+        LOG(ERROR) << "ivox_nearby_type must be one of 0, 6, 18, 26";
+        return false;
     }
 
-    voxel_scan_.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
+    if (imu_init_require_external_stationary_) {
+        LOG(ERROR) << "offline mode cannot satisfy imu_init/require_external_stationary; "
+                   << "set it false only for a bag known to start stationary";
+        return false;
+    }
+    if (!std::isfinite(gyr_cov) || gyr_cov < 0.0 ||
+        !std::isfinite(acc_cov) || acc_cov < 0.0 ||
+        !std::isfinite(b_gyr_cov) || b_gyr_cov < 0.0 ||
+        !std::isfinite(b_acc_cov) || b_acc_cov < 0.0) {
+        LOG(ERROR) << "mapping IMU covariance parameters must be finite and non-negative";
+        return false;
+    }
+    if (!ValidateParams()) {
+        return false;
+    }
+    voxel_scan_.setLeafSize(filter_size_surf_min_, filter_size_surf_min_, filter_size_surf_min_);
 
     lidar_T_wrt_IMU = common::VecFromArray<double>(extrinT_);
     lidar_R_wrt_IMU = common::MatFromArray<double>(extrinR_);
@@ -317,8 +452,110 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
     p_imu_->SetAccCov(common::V3D(acc_cov, acc_cov, acc_cov));
     p_imu_->SetGyrBiasCov(common::V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));
     p_imu_->SetAccBiasCov(common::V3D(b_acc_cov, b_acc_cov, b_acc_cov));
+    p_imu_->SetInitMinSamples(imu_init_min_samples_);
+    p_imu_->SetInitMaxSamples(imu_init_max_samples_);
+    p_imu_->SetInitMinDuration(imu_init_min_duration_sec_);
+    p_imu_->SetInitGyrMeanMax(imu_init_gyr_mean_max_);
+    p_imu_->SetInitGyrStdMax(imu_init_gyr_std_max_);
+    p_imu_->SetInitAccStdMax(imu_init_acc_std_max_);
+    p_imu_->SetInitAccNormRange(imu_init_acc_norm_min_, imu_init_acc_norm_max_);
+    p_imu_->SetExternalStationaryRequired(imu_init_require_external_stationary_);
+    p_imu_->SetExternalStationaryTimeout(imu_init_stationary_timeout_sec_);
 
     run_in_offline_ = true;
+    return true;
+}
+
+bool LaserMapping::ValidateParams() const {
+    const auto finite_nonnegative = [](double value) {
+        return std::isfinite(value) && value >= 0.0;
+    };
+    if (extrinT_.size() != 3 || extrinR_.size() != 9 ||
+        !std::all_of(extrinT_.begin(), extrinT_.end(),
+                     [](double value) { return std::isfinite(value); }) ||
+        !std::all_of(extrinR_.begin(), extrinR_.end(),
+                     [](double value) { return std::isfinite(value); })) {
+        LOG(ERROR) << "mapping/extrinsic_T must contain 3 finite values and extrinsic_R 9";
+        return false;
+    }
+    Eigen::Matrix3d extrinsic_rotation;
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            extrinsic_rotation(row, col) = extrinR_[row * 3 + col];
+        }
+    }
+    if ((extrinsic_rotation.transpose() * extrinsic_rotation - Eigen::Matrix3d::Identity()).norm() > 1e-3 ||
+        std::fabs(extrinsic_rotation.determinant() - 1.0) > 1e-3) {
+        LOG(ERROR) << "mapping/extrinsic_R must be an orthonormal right-handed rotation matrix";
+        return false;
+    }
+    if (!std::isfinite(filter_size_surf_min_) || filter_size_surf_min_ <= 0.0 ||
+        !std::isfinite(filter_size_map_min_) || filter_size_map_min_ <= 0.0 ||
+        !std::isfinite(ivox_options_.resolution_) || ivox_options_.resolution_ <= 0.0 ||
+        ivox_options_.capacity_ == 0 || !std::isfinite(det_range_) || det_range_ <= 0.0 ||
+        !std::isfinite(cube_len_) || cube_len_ <= 0.0) {
+        LOG(ERROR) << "filter sizes, iVox resolution/capacity, det_range and cube size must be positive";
+        return false;
+    }
+    if (preprocess_->PointFilterNum() <= 0 || preprocess_->NumScans() <= 0 ||
+        !std::isfinite(preprocess_->Blind()) || preprocess_->Blind() < 0.0 ||
+        !std::isfinite(preprocess_->TimeScale()) || preprocess_->TimeScale() <= 0.0 ||
+        options::NUM_MAX_ITERATIONS <= 0 || !std::isfinite(options::ESTI_PLANE_THRESHOLD) ||
+        options::ESTI_PLANE_THRESHOLD <= 0.0) {
+        LOG(ERROR) << "invalid preprocess or ICP parameters";
+        return false;
+    }
+    if (tf_world_frame_.empty() || tf_imu_frame_.empty() || odom_imu_topic_.empty() ||
+        (imu_init_require_external_stationary_ && imu_init_stationary_topic_.empty()) ||
+        odom_imu_velocity_frame_ != "world") {
+        LOG(ERROR) << "frame/topic names must be non-empty and odom_imu_velocity_frame must be 'world'";
+        return false;
+    }
+    if (!std::isfinite(odom_imu_max_anchor_age_) || odom_imu_max_anchor_age_ <= 0.0 ||
+        !finite_nonnegative(odom_imu_pos_cov_floor_) ||
+        !finite_nonnegative(odom_imu_rot_cov_floor_) ||
+        !finite_nonnegative(odom_imu_vel_cov_floor_) ||
+        !finite_nonnegative(odom_imu_pos_cov_growth_) ||
+        !finite_nonnegative(odom_imu_rot_cov_growth_) ||
+        !finite_nonnegative(odom_imu_vel_cov_growth_)) {
+        LOG(ERROR) << "invalid high-rate odometry timeout/covariance parameters";
+        return false;
+    }
+    if (imu_init_min_samples_ < 10 || imu_init_max_samples_ < imu_init_min_samples_ ||
+        !std::isfinite(imu_init_min_duration_sec_) ||
+        imu_init_min_duration_sec_ <= 0.0 ||
+        !std::isfinite(imu_init_gyr_mean_max_) || imu_init_gyr_mean_max_ <= 0.0 ||
+        !std::isfinite(imu_init_gyr_std_max_) || imu_init_gyr_std_max_ <= 0.0 ||
+        !std::isfinite(imu_init_acc_std_max_) || imu_init_acc_std_max_ <= 0.0 ||
+        !std::isfinite(imu_init_acc_norm_min_) || imu_init_acc_norm_min_ <= 0.0 ||
+        !std::isfinite(imu_init_acc_norm_max_) ||
+        imu_init_acc_norm_max_ <= imu_init_acc_norm_min_ ||
+        !std::isfinite(imu_init_stationary_timeout_sec_) ||
+        imu_init_stationary_timeout_sec_ <= 0.0) {
+        LOG(ERROR) << "invalid imu_init stationary-window parameters";
+        return false;
+    }
+    if (max_lidar_buffer_size_ == 0 || max_imu_buffer_size_ == 0 ||
+        !std::isfinite(max_sensor_buffer_age_) || max_sensor_buffer_age_ <= 0.0) {
+        LOG(ERROR) << "sensor buffer limits must be positive";
+        return false;
+    }
+    if (divergence_check_en_ &&
+        (!std::isfinite(div_vel_max_) || div_vel_max_ <= 0.0 ||
+         !std::isfinite(div_pos_cov_max_) || div_pos_cov_max_ <= 0.0 ||
+         div_min_eff_pts_ < 1 || div_min_eff_consecutive_ < 1 ||
+         div_recover_eff_pts_ < div_min_eff_pts_ || div_recover_consecutive_ < 1 ||
+         div_soft_timeout_consecutive_ < 1 ||
+         !std::isfinite(div_recover_residual_max_) || div_recover_residual_max_ < 0.0 ||
+         !std::isfinite(div_startup_grace_sec_) || div_startup_grace_sec_ < 0.0 ||
+         div_no_effective_consecutive_ < 1)) {
+        LOG(ERROR) << "invalid divergence thresholds";
+        return false;
+    }
+    if (pcd_save_en_ && pcd_save_interval_ <= 0) {
+        LOG(ERROR) << "pcd_save enabled with unbounded/non-positive interval; use a positive bounded interval";
+        return false;
+    }
     return true;
 }
 
@@ -330,28 +567,50 @@ void LaserMapping::SubAndPubToROS(ros::NodeHandle &nh) {
 
     if (preprocess_->GetLidarType() == LidarType::AVIA) {
         sub_pcl_ = nh.subscribe<livox_ros_driver::CustomMsg>(
-            lidar_topic, 200000, [this](const livox_ros_driver::CustomMsg::ConstPtr &msg) { LivoxPCLCallBack(msg); });
+            lidar_topic, static_cast<uint32_t>(max_lidar_buffer_size_),
+            [this](const livox_ros_driver::CustomMsg::ConstPtr &msg) { LivoxPCLCallBack(msg); });
     } else {
         sub_pcl_ = nh.subscribe<sensor_msgs::PointCloud2>(
-            lidar_topic, 200000, [this](const sensor_msgs::PointCloud2::ConstPtr &msg) { StandardPCLCallBack(msg); });
+            lidar_topic, static_cast<uint32_t>(max_lidar_buffer_size_),
+            [this](const sensor_msgs::PointCloud2::ConstPtr &msg) { StandardPCLCallBack(msg); });
     }
 
-    sub_imu_ = nh.subscribe<sensor_msgs::Imu>(imu_topic, 200000,
+    sub_imu_ = nh.subscribe<sensor_msgs::Imu>(imu_topic, static_cast<uint32_t>(max_imu_buffer_size_),
                                               [this](const sensor_msgs::Imu::ConstPtr &msg) { IMUCallBack(msg); });
+    if (imu_init_require_external_stationary_) {
+        sub_imu_init_stationary_ = nh.subscribe<std_msgs::Bool>(
+            imu_init_stationary_topic_, 1,
+            [this](const std_msgs::Bool::ConstPtr &msg) {
+                if (p_imu_->SetExternalStationaryConfirmed(msg->data)) {
+                    // 外部确认刚开始、变 false 或曾超时：候选静止窗口必须从此刻重新收集，
+                    // 因此同时清掉确认前积压的 IMU/LiDAR，不能让历史运动样本混入初始化。
+                    std::lock_guard<std::mutex> lk(mtx_buffer_);
+                    imu_buffer_.clear();
+                    lidar_buffer_.clear();
+                    time_buffer_.clear();
+                    lidar_pushed_ = false;
+                    ClearCurrentMeasure();
+                    InvalidateFastState();
+                }
+            });
+        LOG(INFO) << "IMU initialization waits for external stationary confirmation on "
+                  << imu_init_stationary_topic_;
+    }
 
     // ROS publisher init
     path_.header.stamp = ros::Time::now();
     path_.header.frame_id = tf_world_frame_;
 
-    pub_laser_cloud_world_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered", 100000);
-    pub_laser_cloud_body_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered_body", 100000);
-    pub_laser_cloud_effect_world_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered_effect_world", 100000);
-    pub_odom_aft_mapped_ = nh.advertise<nav_msgs::Odometry>("/Odometry", 100000);
-    pub_path_ = nh.advertise<nav_msgs::Path>("/path", 100000);
+    pub_laser_cloud_world_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered", 2);
+    pub_laser_cloud_body_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered_body", 2);
+    pub_laser_cloud_effect_world_ = nh.advertise<sensor_msgs::PointCloud2>("/cloud_registered_effect_world", 2);
+    pub_odom_aft_mapped_ = nh.advertise<nav_msgs::Odometry>("/Odometry", 10);
+    pub_path_ = nh.advertise<nav_msgs::Path>("/path", 2);
     // APEX：仅当 odom_imu_pub_en 为真时注册发布器，避免无效话题与下游误订阅
     if (odom_imu_pub_en_) {
-        pub_odom_imu_ = nh.advertise<nav_msgs::Odometry>(odom_imu_topic_, 2000);
-        LOG(INFO) << "High-freq IMU odometry enabled, topic: " << odom_imu_topic_;
+        pub_odom_imu_ = nh.advertise<nav_msgs::Odometry>(odom_imu_topic_, 20);
+        LOG(INFO) << "High-freq IMU odometry enabled, topic: " << odom_imu_topic_
+                  << "; twist.linear frame=world (APEX compatibility, non-standard nav_msgs convention)";
     }
 }
 
@@ -360,31 +619,113 @@ LaserMapping::LaserMapping() {
     p_imu_.reset(new ImuProcess());
 }
 
+void LaserMapping::InvalidateFastState() {
+    std::lock_guard<std::mutex> lk(fast_state_mtx_);
+    fast_state_.valid = false;
+    fast_state_.has_prev_imu = false;
+    fast_state_.time = -1.0;
+    last_imu_integrate_time_ = -1.0;
+}
+
+void LaserMapping::ClearCurrentMeasure() {
+    measures_.imu_.clear();
+    measures_.lidar_.reset(new PointCloudType());
+    measures_.lidar_bag_time_ = 0.0;
+    measures_.lidar_end_time_ = 0.0;
+}
+
+void LaserMapping::LatchSensorTimeFault(const char *reason) {
+    const bool was_faulted = sensor_time_fault_.exchange(true);
+    InvalidateFastState();
+    if (!was_faulted) {
+        LOG(ERROR) << "[sensor-time] " << reason
+                   << "; permanently stop odometry until node restart";
+    }
+}
+
+void LaserMapping::HandleLidarObservationFailure(const char *reason) {
+    effect_feat_num_ = 0;
+    match_no_neighbor_num_ = static_cast<int>(scan_down_body_ ? scan_down_body_->size() : 0);
+    match_plane_fail_num_ = 0;
+    match_residual_fail_num_ = 0;
+    corr_pts_.clear();
+    corr_norm_.clear();
+    nearest_points_.clear();
+    scan_down_world_->clear();
+    scan_down_body_->clear();
+
+    LOG(WARNING) << "[lidar-observation] " << reason
+                 << "; frame rejected, map and LiDAR anchor unchanged";
+
+    if (!divergence_check_en_ || !flg_EKF_inited_ || hard_diverged_) {
+        return;
+    }
+    const double elapsed = measures_.lidar_bag_time_ - first_lidar_time_;
+    if (elapsed < div_startup_grace_sec_) {
+        no_effective_consecutive_ = 0;
+        low_eff_consecutive_ = 0;
+        return;
+    }
+
+    ++no_effective_consecutive_;
+    ++low_eff_consecutive_;
+    high_eff_consecutive_ = 0;
+
+    if (div_fail_stop_en_) {
+        if (no_effective_consecutive_ >= div_no_effective_consecutive_ ||
+            low_eff_consecutive_ >= div_min_eff_consecutive_) {
+            hard_diverged_ = true;
+            InvalidateFastState();
+            LOG(ERROR) << "[divergence] STRICT FAIL-STOP: rejected LiDAR observations for "
+                       << no_effective_consecutive_
+                       << " consecutive frames -> permanently stop output until restart";
+        }
+        return;
+    }
+
+    if (!soft_diverged_ && low_eff_consecutive_ >= div_min_eff_consecutive_) {
+        if (!div_soft_recovery_en_) {
+            hard_diverged_ = true;
+            InvalidateFastState();
+            LOG(ERROR) << "[divergence] rejected LiDAR observations with recovery disabled"
+                       << " -> permanently stop output until restart";
+            return;
+        }
+        soft_diverged_ = true;
+        soft_diverged_age_ = 0;
+    }
+    if (soft_diverged_ && ++soft_diverged_age_ >= div_soft_timeout_consecutive_) {
+        hard_diverged_ = true;
+        InvalidateFastState();
+        LOG(ERROR) << "[divergence] rejected LiDAR observations timed out"
+                   << " -> permanently stop output until restart";
+    }
+}
+
 void LaserMapping::Run() {
+    // 时间轴回跳后继续预测会产生负 dt 或跨时间纪元配对。飞行中禁止内部自动重置，
+    // 因此锁定停发并等待外层在 disarmed 状态重启节点。
+    if (sensor_time_fault_.load()) {
+        return;
+    }
     if (!SyncPackages()) {
         return;
     }
 
     /// IMU process, kf prediction, undistortion
+    // 每帧处理前主动清空，保证 ImuProcess 的任何早退都不可能复用上一帧点云。
+    if (scan_undistort_ == nullptr) {
+        LOG(ERROR) << "scan_undistort_ is null";
+        HandleLidarObservationFailure("null undistorted cloud pointer");
+        return;
+    }
+    scan_undistort_->clear();
     p_imu_->Process(measures_, kf_, scan_undistort_);
-    if (scan_undistort_->empty() || (scan_undistort_ == nullptr)) {
+    if (scan_undistort_->empty()) {
         LOG(WARNING) << "No point, skip this scan!";
+        HandleLidarObservationFailure("empty undistorted cloud");
         return;
     }
-
-    /// the first scan
-    if (flg_first_scan_) {
-        state_point_ = kf_.get_x();
-        scan_down_world_->resize(scan_undistort_->size());
-        for (int i = 0; i < scan_undistort_->size(); i++) {
-            PointBodyToWorld(&scan_undistort_->points[i], &scan_down_world_->points[i]);
-        }
-        ivox_->AddPoints(scan_down_world_->points);
-        first_lidar_time_ = measures_.lidar_bag_time_;
-        flg_first_scan_ = false;
-        return;
-    }
-    flg_EKF_inited_ = (measures_.lidar_bag_time_ - first_lidar_time_) >= options::INIT_TIME;
 
     /// downsample
     Timer::Evaluate(
@@ -397,13 +738,31 @@ void LaserMapping::Run() {
     int cur_pts = scan_down_body_->size();
     if (cur_pts < 5) {
         LOG(WARNING) << "Too few points, skip this scan!" << scan_undistort_->size() << ", " << scan_down_body_->size();
+        HandleLidarObservationFailure("fewer than 5 downsampled points");
         return;
     }
+
+    /// the first valid scan：同样经过降采样和最少点数门槛，禁止 1~4 点直接污染初始地图。
+    if (flg_first_scan_) {
+        state_point_ = kf_.get_x();
+        scan_down_world_->resize(cur_pts);
+        for (int i = 0; i < cur_pts; i++) {
+            PointBodyToWorld(&scan_down_body_->points[i], &scan_down_world_->points[i]);
+        }
+        ivox_->AddPoints(scan_down_world_->points);
+        first_lidar_time_ = measures_.lidar_bag_time_;
+        flg_first_scan_ = false;
+        return;
+    }
+    flg_EKF_inited_ = (measures_.lidar_bag_time_ - first_lidar_time_) >= options::INIT_TIME;
+
     scan_down_world_->resize(cur_pts);
     nearest_points_.resize(cur_pts);
     residuals_.resize(cur_pts, 0);
     point_selected_surf_.resize(cur_pts, true);
     plane_coef_.resize(cur_pts, common::V4F::Zero());
+    // 每个 LiDAR 帧重新初始化逐点匹配状态；后续 par_unseq 仅写各自下标，线程安全。
+    match_status_.assign(cur_pts, MatchStatus::kNoNeighbor);
 
     // ICP and iterated Kalman filter update
     Timer::Evaluate(
@@ -425,36 +784,65 @@ void LaserMapping::Run() {
             // APEX：本帧 LiDAR iEKF 更新后，用当前 EKF 状态重置高频镜像；帧间漂移由此截断
             // 任一档发散且 stop_pub 时跳过 anchor；软发散自恢复后此处会重新 anchor，让 fast_state_ 跟上 EKF
             // anchor 是单步对齐，has_prev_imu = false 保证下一条 IMU 走 Euler 兜底，无跳变
-            if (odom_imu_pub_en_ && flg_EKF_inited_ &&
-                !(IsDiverged() && divergence_action_ == DivergenceAction::kStopPub)) {
-                std::lock_guard<std::mutex> lk(fast_state_mtx_);
-                fast_state_.pos = state_point_.pos;
-                fast_state_.rot = Eigen::Quaterniond(state_point_.rot.matrix()).normalized();
-                fast_state_.vel = state_point_.vel;
-                fast_state_.bg = state_point_.bg;
-                fast_state_.ba = state_point_.ba;
-                fast_state_.grav = Eigen::Vector3d(state_point_.grav[0], state_point_.grav[1], state_point_.grav[2]);
-                fast_state_.time = lidar_end_time_;
-                fast_state_.valid = true;
-                // anchor 后 bias 已被 EKF 更新，旧的 (omega_prev, acc_body_prev) 不再适用，需失效
-                // 下一条 IMU 走 Forward Euler 兜底 1 步，再恢复中点积分
-                fast_state_.has_prev_imu = false;
-                // 与 lidar_end_time_ 对齐，减少 IMU 时间戳略早于本帧末端时的负 dt
-                last_imu_integrate_time_ = lidar_end_time_;
+            const bool anchor_observation_healthy =
+                !divergence_check_en_ || effect_feat_num_ >= div_min_eff_pts_;
+            if (odom_imu_pub_en_ && flg_EKF_inited_ && anchor_observation_healthy && !ShouldStopOutput()) {
+                const auto P = kf_.get_P();
+                if (!P.allFinite()) {
+                    hard_diverged_ = true;
+                    InvalidateFastState();
+                    LOG(ERROR) << "[high-rate-odom] non-finite EKF covariance; reject LiDAR anchor";
+                } else {
+                    std::lock_guard<std::mutex> lk(fast_state_mtx_);
+                    fast_state_.pos = state_point_.pos;
+                    fast_state_.rot = Eigen::Quaterniond(state_point_.rot.matrix()).normalized();
+                    fast_state_.vel = state_point_.vel;
+                    fast_state_.bg = state_point_.bg;
+                    fast_state_.ba = state_point_.ba;
+                    fast_state_.grav =
+                        Eigen::Vector3d(state_point_.grav[0], state_point_.grav[1], state_point_.grav[2]);
+
+                    // nav_msgs/PoseWithCovariance 与 IKFoM 前 6 维顺序均为
+                    // [position(0..2), rotation(3..5)]。
+                    fast_state_.pose_cov.setZero();
+                    fast_state_.pose_cov = P.block<6, 6>(0, 0);
+
+                    // 兼容既有 APEX：twist.linear 是世界系速度。未发布角速度，因此把角速度
+                    // 方差设为很大，防止下游把默认 0 当作高可信角速度。
+                    fast_state_.twist_cov.setZero();
+                    fast_state_.twist_cov.block<3, 3>(0, 0) = P.block<3, 3>(12, 12);
+                    fast_state_.twist_cov.block<3, 3>(3, 3) =
+                        Eigen::Matrix3d::Identity() * 1e3;
+
+                    fast_state_.time = lidar_end_time_;
+                    fast_state_.valid = true;
+                    last_lidar_anchor_time_ = lidar_end_time_;
+                    anchor_timeout_logged_ = false;
+                    // anchor 后 bias 已被 EKF 更新，旧的 (omega_prev, acc_body_prev) 不再适用，需失效
+                    fast_state_.has_prev_imu = false;
+                    last_imu_integrate_time_ = lidar_end_time_;
+                }
             }
         },
         "IEKF Solve and Update");
 
-    // APEX：发散且 stop_pub 时冻结地图增量。否则用「漂移的 state」继续写 iVox 会污染地图，
-    //      让软发散无法可靠恢复，甚至自我升级到硬发散。warn 模式保留原行为，由用户自担风险。
-    const bool freeze_map = divergence_check_en_ && IsDiverged() &&
-                            divergence_action_ == DivergenceAction::kStopPub;
+    // APEX：统一地图保护：
+    //   1) 已进入输出关断状态时永久冻图；
+    //   2) 严格模式下，任一零有效点帧立即禁止入图（包括启动 3 秒宽限期），阻断坏状态污染 iVox。
+    const bool freeze_map = ShouldStopOutput() ||
+                            (divergence_check_en_ && div_fail_stop_en_ && effect_feat_num_ == 0);
     if (!freeze_map) {
         Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
     }
 
     LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " downsamp " << cur_pts
               << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
+
+    // 发散/时间轴故障时，主里程计、路径及调试点云统一静默，避免下游误用旧状态。
+    if (ShouldStopOutput()) {
+        frame_num_++;
+        return;
+    }
 
     // publish or save map pcd
     if (run_in_offline_) {
@@ -487,13 +875,28 @@ void LaserMapping::Run() {
 }
 
 void LaserMapping::StandardPCLCallBack(const sensor_msgs::PointCloud2::ConstPtr &msg) {
-    mtx_buffer_.lock();
+    std::lock_guard<std::mutex> lk(mtx_buffer_);
+    if (!std::isfinite(msg->header.stamp.toSec())) {
+        lidar_buffer_.clear();
+        time_buffer_.clear();
+        imu_buffer_.clear();
+        lidar_pushed_ = false;
+        ClearCurrentMeasure();
+        LatchSensorTimeFault("standard LiDAR timestamp is non-finite");
+        return;
+    }
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
             if (msg->header.stamp.toSec() < last_timestamp_lidar_) {
-                LOG(ERROR) << "lidar loop back, clear buffer";
                 lidar_buffer_.clear();
+                time_buffer_.clear();
+                imu_buffer_.clear();
+                lidar_pushed_ = false;
+                ClearCurrentMeasure();
+                last_timestamp_lidar_ = msg->header.stamp.toSec();
+                LatchSensorTimeFault("standard LiDAR timestamp moved backwards");
+                return;
             }
 
             PointCloudType::Ptr ptr(new PointCloudType());
@@ -501,19 +904,47 @@ void LaserMapping::StandardPCLCallBack(const sensor_msgs::PointCloud2::ConstPtr 
             lidar_buffer_.push_back(ptr);
             time_buffer_.push_back(msg->header.stamp.toSec());
             last_timestamp_lidar_ = msg->header.stamp.toSec();
+            bool dropped = false;
+            while (!time_buffer_.empty() &&
+                   (lidar_buffer_.size() > max_lidar_buffer_size_ ||
+                    last_timestamp_lidar_ - time_buffer_.front() > max_sensor_buffer_age_)) {
+                lidar_buffer_.pop_front();
+                time_buffer_.pop_front();
+                dropped = true;
+            }
+            if (dropped) {
+                lidar_pushed_ = false;
+                ClearCurrentMeasure();
+                InvalidateFastState();
+                LOG(WARNING) << "Dropped stale Standard LiDAR scans to bound latency/memory";
+            }
         },
         "Preprocess (Standard)");
-    mtx_buffer_.unlock();
 }
 
 void LaserMapping::LivoxPCLCallBack(const livox_ros_driver::CustomMsg::ConstPtr &msg) {
-    mtx_buffer_.lock();
+    std::lock_guard<std::mutex> lk(mtx_buffer_);
+    if (!std::isfinite(msg->header.stamp.toSec())) {
+        lidar_buffer_.clear();
+        time_buffer_.clear();
+        imu_buffer_.clear();
+        lidar_pushed_ = false;
+        ClearCurrentMeasure();
+        LatchSensorTimeFault("Livox LiDAR timestamp is non-finite");
+        return;
+    }
     Timer::Evaluate(
         [&, this]() {
             scan_count_++;
             if (msg->header.stamp.toSec() < last_timestamp_lidar_) {
-                LOG(WARNING) << "lidar loop back, clear buffer";
                 lidar_buffer_.clear();
+                time_buffer_.clear();
+                imu_buffer_.clear();
+                lidar_pushed_ = false;
+                ClearCurrentMeasure();
+                last_timestamp_lidar_ = msg->header.stamp.toSec();
+                LatchSensorTimeFault("Livox LiDAR timestamp moved backwards");
+                return;
             }
 
             last_timestamp_lidar_ = msg->header.stamp.toSec();
@@ -535,14 +966,35 @@ void LaserMapping::LivoxPCLCallBack(const livox_ros_driver::CustomMsg::ConstPtr 
             preprocess_->Process(msg, ptr);
             lidar_buffer_.emplace_back(ptr);
             time_buffer_.emplace_back(last_timestamp_lidar_);
+            bool dropped = false;
+            while (!time_buffer_.empty() &&
+                   (lidar_buffer_.size() > max_lidar_buffer_size_ ||
+                    last_timestamp_lidar_ - time_buffer_.front() > max_sensor_buffer_age_)) {
+                lidar_buffer_.pop_front();
+                time_buffer_.pop_front();
+                dropped = true;
+            }
+            if (dropped) {
+                lidar_pushed_ = false;
+                ClearCurrentMeasure();
+                InvalidateFastState();
+                LOG(WARNING) << "Dropped stale Livox scans to bound latency/memory";
+            }
         },
         "Preprocess (Livox)");
-
-    mtx_buffer_.unlock();
 }
 
 void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
     publish_count_++;
+    const auto &acc = msg_in->linear_acceleration;
+    const auto &gyr = msg_in->angular_velocity;
+    if (!std::isfinite(msg_in->header.stamp.toSec()) ||
+        !std::isfinite(acc.x) || !std::isfinite(acc.y) || !std::isfinite(acc.z) ||
+        !std::isfinite(gyr.x) || !std::isfinite(gyr.y) || !std::isfinite(gyr.z)) {
+        LOG(ERROR) << "Reject non-finite IMU sample and invalidate high-rate odometry";
+        InvalidateFastState();
+        return;
+    }
     sensor_msgs::Imu::Ptr msg(new sensor_msgs::Imu(*msg_in));
 
     if (abs(timediff_lidar_wrt_imu_) > 0.1 && time_sync_en_) {
@@ -551,15 +1003,33 @@ void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
 
     double timestamp = msg->header.stamp.toSec();
 
-    mtx_buffer_.lock();
-    if (timestamp < last_timestamp_imu_) {
-        LOG(WARNING) << "imu loop back, clear buffer";
-        imu_buffer_.clear();
-    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_buffer_);
+        if (timestamp < last_timestamp_imu_) {
+            imu_buffer_.clear();
+            lidar_buffer_.clear();
+            time_buffer_.clear();
+            lidar_pushed_ = false;
+            ClearCurrentMeasure();
+            last_timestamp_imu_ = timestamp;
+            LatchSensorTimeFault("IMU timestamp moved backwards");
+            return;
+        }
 
-    last_timestamp_imu_ = timestamp;
-    imu_buffer_.emplace_back(msg);
-    mtx_buffer_.unlock();
+        last_timestamp_imu_ = timestamp;
+        imu_buffer_.emplace_back(msg);
+        bool dropped = false;
+        while (!imu_buffer_.empty() &&
+               (imu_buffer_.size() > max_imu_buffer_size_ ||
+                timestamp - imu_buffer_.front()->header.stamp.toSec() > max_sensor_buffer_age_)) {
+            imu_buffer_.pop_front();
+            dropped = true;
+        }
+        if (dropped) {
+            InvalidateFastState();
+            LOG(WARNING) << "Dropped stale IMU samples to bound latency/memory";
+        }
+    }
 
     // APEX：入队后立刻用本帧 IMU 推进 fast_state_ 并发布（与主线程顺序 spin，无并发写 kf_）
     if (odom_imu_pub_en_) {
@@ -568,7 +1038,18 @@ void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
 }
 
 bool LaserMapping::SyncPackages() {
-    if (lidar_buffer_.empty() || imu_buffer_.empty()) {
+    std::lock_guard<std::mutex> lk(mtx_buffer_);
+    if (sensor_time_fault_.load() || lidar_buffer_.empty() || time_buffer_.empty() || imu_buffer_.empty()) {
+        return false;
+    }
+    // 两个 LiDAR deque 必须严格一一对应；若不一致，不能猜测配对关系。
+    if (lidar_buffer_.size() != time_buffer_.size()) {
+        imu_buffer_.clear();
+        lidar_buffer_.clear();
+        time_buffer_.clear();
+        lidar_pushed_ = false;
+        ClearCurrentMeasure();
+        LatchSensorTimeFault("LiDAR cloud/time buffers lost alignment");
         return false;
     }
 
@@ -598,13 +1079,25 @@ bool LaserMapping::SyncPackages() {
     }
 
     /*** push imu_ data, and pop from imu_ buffer ***/
-    double imu_time = imu_buffer_.front()->header.stamp.toSec();
     measures_.imu_.clear();
-    while ((!imu_buffer_.empty()) && (imu_time < lidar_end_time_)) {
-        imu_time = imu_buffer_.front()->header.stamp.toSec();
+    while (!imu_buffer_.empty()) {
+        const double imu_time = imu_buffer_.front()->header.stamp.toSec();
         if (imu_time > lidar_end_time_) break;
         measures_.imu_.push_back(imu_buffer_.front());
         imu_buffer_.pop_front();
+    }
+
+    // 当前扫描末端早于队列中第一条 IMU，说明该扫描没有任何可用于预测/去畸变的 IMU。
+    // 丢弃扫描但绝不把空包交给 ImuProcess，也不复用上一帧 scan_undistort_。
+    if (measures_.imu_.empty()) {
+        LOG(WARNING) << "Drop LiDAR scan without an IMU sample in its time span";
+        HandleLidarObservationFailure("LiDAR scan has no synchronized IMU sample");
+        lidar_buffer_.pop_front();
+        time_buffer_.pop_front();
+        lidar_pushed_ = false;
+        ClearCurrentMeasure();
+        InvalidateFastState();
+        return false;
     }
 
     lidar_buffer_.pop_front();
@@ -631,7 +1124,10 @@ void LaserMapping::MapIncremental() {
         index[i] = i;
     }
 
-    std::for_each(std::execution::unseq, index.begin(), index.end(), [&](const size_t &i) {
+    // APEX 修复：这里会向 points_to_add / point_no_need_downsample 执行 emplace_back。
+    // std::execution::unseq 允许编译器向量化/重排循环体，对同一个 std::vector 写入属于未定义行为；
+    // 地图增量写入必须确定、稳定，因此改为普通顺序循环。
+    for (const size_t &i : index) {
         /* transform to world frame */
         PointBodyToWorld(&(scan_down_body_->points[i]), &(scan_down_world_->points[i]));
 
@@ -649,7 +1145,7 @@ void LaserMapping::MapIncremental() {
                 fabs(dis_2_center.y()) > 0.5 * filter_size_map_min_ &&
                 fabs(dis_2_center.z()) > 0.5 * filter_size_map_min_) {
                 point_no_need_downsample.emplace_back(point_world);
-                return;
+                continue;
             }
 
             bool need_add = true;
@@ -668,7 +1164,7 @@ void LaserMapping::MapIncremental() {
         } else {
             points_to_add.emplace_back(point_world);
         }
-    });
+    }
 
     Timer::Evaluate(
         [&, this]() {
@@ -714,9 +1210,14 @@ void LaserMapping::ObsModel(state_ikfom &s, esekfom::dyn_share_datastruct<double
                     points_near.clear();
                     ivox_->GetClosestPoint(point_world, points_near, options::NUM_MATCH_POINTS);
                     point_selected_surf_[i] = points_near.size() >= options::MIN_NUM_MATCH_POINTS;
-                    if (point_selected_surf_[i]) {
+                    if (!point_selected_surf_[i]) {
+                        match_status_[i] = MatchStatus::kNoNeighbor;
+                    } else {
                         point_selected_surf_[i] =
                             common::esti_plane(plane_coef_[i], points_near, options::ESTI_PLANE_THRESHOLD);
+                        if (!point_selected_surf_[i]) {
+                            match_status_[i] = MatchStatus::kPlaneFail;
+                        }
                     }
                 }
 
@@ -729,8 +1230,10 @@ void LaserMapping::ObsModel(state_ikfom &s, esekfom::dyn_share_datastruct<double
                     if (valid_corr) {
                         point_selected_surf_[i] = true;
                         residuals_[i] = pd2;
+                        match_status_[i] = MatchStatus::kEffective;
                     } else {
                         point_selected_surf_[i] = false;
+                        match_status_[i] = MatchStatus::kResidualFail;
                     }
                 }
             });
@@ -738,6 +1241,9 @@ void LaserMapping::ObsModel(state_ikfom &s, esekfom::dyn_share_datastruct<double
         "    ObsModel (Lidar Match)");
 
     effect_feat_num_ = 0;
+    match_no_neighbor_num_ = 0;
+    match_plane_fail_num_ = 0;
+    match_residual_fail_num_ = 0;
 
     corr_pts_.resize(cnt_pts);
     corr_norm_.resize(cnt_pts);
@@ -748,6 +1254,22 @@ void LaserMapping::ObsModel(state_ikfom &s, esekfom::dyn_share_datastruct<double
             corr_pts_[effect_feat_num_][3] = residuals_[i];
 
             effect_feat_num_++;
+        } else {
+            switch (match_status_[i]) {
+                case MatchStatus::kNoNeighbor:
+                    ++match_no_neighbor_num_;
+                    break;
+                case MatchStatus::kPlaneFail:
+                    ++match_plane_fail_num_;
+                    break;
+                case MatchStatus::kResidualFail:
+                    ++match_residual_fail_num_;
+                    break;
+                case MatchStatus::kEffective:
+                    // 防御性分支：最终选择标志优先；正常情况下不会进入。
+                    ++match_residual_fail_num_;
+                    break;
+            }
         }
     }
     corr_pts_.resize(effect_feat_num_);
@@ -755,7 +1277,6 @@ void LaserMapping::ObsModel(state_ikfom &s, esekfom::dyn_share_datastruct<double
 
     if (effect_feat_num_ < 1) {
         ekfom_data.valid = false;
-        LOG(WARNING) << "No Effective Points!";
         return;
     }
 
@@ -816,7 +1337,7 @@ void LaserMapping::PublishPath(const ros::Publisher pub_path) {
 void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
     // APEX：发散检测开启 + 动作为 stop_pub 时，停止发布主里程计
     // 任一档发散（软/硬）都触发；软发散会在 effect_feat_num 恢复后自动清除，硬发散需重启节点
-    if (divergence_check_en_ && IsDiverged() && divergence_action_ == DivergenceAction::kStopPub) {
+    if (ShouldStopOutput()) {
         return;
     }
 
@@ -829,13 +1350,9 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
     // 现在调换顺序：先写协方差，再发布，保证 pose.covariance 与本帧 pose 时间同步。
     auto P = kf_.get_P();
     for (int i = 0; i < 6; i++) {
-        int k = i < 3 ? i + 3 : i - 3;
-        odom_aft_mapped_.pose.covariance[i * 6 + 0] = P(k, 3);
-        odom_aft_mapped_.pose.covariance[i * 6 + 1] = P(k, 4);
-        odom_aft_mapped_.pose.covariance[i * 6 + 2] = P(k, 5);
-        odom_aft_mapped_.pose.covariance[i * 6 + 3] = P(k, 0);
-        odom_aft_mapped_.pose.covariance[i * 6 + 4] = P(k, 1);
-        odom_aft_mapped_.pose.covariance[i * 6 + 5] = P(k, 2);
+        for (int j = 0; j < 6; ++j) {
+            odom_aft_mapped_.pose.covariance[i * 6 + j] = P(i, j);
+        }
     }
     pub_odom_aft_mapped.publish(odom_aft_mapped_);
 
@@ -853,11 +1370,22 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
 }
 
 void LaserMapping::CheckAndUpdateDivergence() {
-    // 未启用 / EKF 还在 INIT 阶段：清零计数器后放行
-    if (!divergence_check_en_ || !flg_EKF_inited_) {
+    // 未启用：清零所有观测质量计数器，保持上游行为。
+    if (!divergence_check_en_) {
         low_eff_consecutive_ = 0;
         high_eff_consecutive_ = 0;
         soft_diverged_age_ = 0;
+        no_effective_consecutive_ = 0;
+        return;
+    }
+
+    // 普通 v1.2 模式保持原行为：INIT_TIME 前不检测。
+    // 严格失效模式例外：硬故障始终检测，启动 3 秒宽限只豁免观测质量触发。
+    if (!div_fail_stop_en_ && !flg_EKF_inited_) {
+        low_eff_consecutive_ = 0;
+        high_eff_consecutive_ = 0;
+        soft_diverged_age_ = 0;
+        no_effective_consecutive_ = 0;
         return;
     }
 
@@ -887,23 +1415,39 @@ void LaserMapping::CheckAndUpdateDivergence() {
     }
 
     auto P = kf_.get_P();
-    const double sx = std::sqrt(std::max(0.0, P(3, 3)));
-    const double sy = std::sqrt(std::max(0.0, P(4, 4)));
-    const double sz = std::sqrt(std::max(0.0, P(5, 5)));
-    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) {
-        LOG(ERROR) << "[divergence] non-finite position covariance";
+    const double pxx = P(0, 0);
+    const double pyy = P(1, 1);
+    const double pzz = P(2, 2);
+    if (!std::isfinite(pxx) || !std::isfinite(pyy) || !std::isfinite(pzz) ||
+        pxx < 0.0 || pyy < 0.0 || pzz < 0.0) {
+        LOG(ERROR) << "[divergence] invalid position covariance diagonal: "
+                   << pxx << ", " << pyy << ", " << pzz;
         hard_fail = true;
-    } else if (std::max({sx, sy, sz}) > div_pos_cov_max_) {
-        LOG(ERROR) << "[divergence] pos sigma (" << sx << ", " << sy << ", " << sz
-                   << ") exceeds pos_cov_max " << div_pos_cov_max_;
-        hard_fail = true;
+    } else {
+        const double sx = std::sqrt(pxx);
+        const double sy = std::sqrt(pyy);
+        const double sz = std::sqrt(pzz);
+        if (std::max({sx, sy, sz}) > div_pos_cov_max_) {
+            LOG(ERROR) << "[divergence] pos sigma (" << sx << ", " << sy << ", " << sz
+                       << ") exceeds pos_cov_max " << div_pos_cov_max_;
+            hard_fail = true;
+        }
     }
 
     if (hard_fail) {
         hard_diverged_ = true;
         LOG(ERROR) << "[divergence] LIO HARD-DIVERGED (state corrupted), action="
-                   << (divergence_action_ == DivergenceAction::kStopPub ? "stop_pub" : "warn")
+                   << (ShouldStopOutput() ? "stop_pub" : "warn")
                    << " (sticky; restart node to clear)";
+        return;
+    }
+
+    // 严格模式在 INIT_TIME 前仍检查硬故障，但观测质量计数要等 EKF 初始化完成。
+    if (!flg_EKF_inited_) {
+        low_eff_consecutive_ = 0;
+        high_eff_consecutive_ = 0;
+        soft_diverged_age_ = 0;
+        no_effective_consecutive_ = 0;
         return;
     }
 
@@ -916,6 +1460,59 @@ void LaserMapping::CheckAndUpdateDivergence() {
             sum += std::fabs(corr_pts_[i][3]);
         }
         residual_mean = sum / effect_feat_num_;
+    }
+
+    // 每个低质量 LiDAR 帧只输出一条原因汇总；控制逻辑直接读统计量，不解析日志字符串。
+    if (effect_feat_num_ < div_min_eff_pts_) {
+        LOG(WARNING) << "[lidar-match] total=" << scan_down_body_->size()
+                     << " effective=" << effect_feat_num_
+                     << " no_neighbor=" << match_no_neighbor_num_
+                     << " plane_fail=" << match_plane_fail_num_
+                     << " residual_fail=" << match_residual_fail_num_
+                     << (effect_feat_num_ == 0 ? " (No Effective Points)" : "");
+    }
+
+    // ===== 严格失效模式：无自动恢复，触发后直接锁定为硬发散 =====
+    if (div_fail_stop_en_) {
+        const double elapsed_from_first_map = measures_.lidar_bag_time_ - first_lidar_time_;
+
+        // 启动宽限期：允许初始化阶段偶发零有效点，不触发停发；但 Run() 仍会禁止该坏帧入图。
+        if (elapsed_from_first_map < div_startup_grace_sec_) {
+            low_eff_consecutive_ = 0;
+            high_eff_consecutive_ = 0;
+            soft_diverged_age_ = 0;
+            no_effective_consecutive_ = 0;
+            return;
+        }
+
+        if (effect_feat_num_ == 0) {
+            ++no_effective_consecutive_;
+        } else {
+            no_effective_consecutive_ = 0;
+        }
+
+        if (no_effective_consecutive_ >= div_no_effective_consecutive_) {
+            hard_diverged_ = true;
+            LOG(ERROR) << "[divergence] STRICT FAIL-STOP: zero effective points for "
+                       << no_effective_consecutive_ << " consecutive LiDAR frames"
+                       << " -> permanently stop odometry and freeze map until node restart";
+            return;
+        }
+
+        // 完全失配走上面的 3 帧快触发；仍有少量约束时保留原低有效点慢触发，但直接 sticky。
+        if (effect_feat_num_ < div_min_eff_pts_) {
+            ++low_eff_consecutive_;
+            if (low_eff_consecutive_ >= div_min_eff_consecutive_) {
+                hard_diverged_ = true;
+                LOG(ERROR) << "[divergence] STRICT FAIL-STOP: effect_feat_num < "
+                           << div_min_eff_pts_ << " for " << low_eff_consecutive_
+                           << " consecutive LiDAR frames"
+                           << " -> permanently stop odometry and freeze map until node restart";
+            }
+        } else {
+            low_eff_consecutive_ = 0;
+        }
+        return;
     }
 
     // ===== 软发散：仅观测信息暂时不足；状态未必污染，可在点云 + 残差同时健康后清除 =====
@@ -950,7 +1547,8 @@ void LaserMapping::CheckAndUpdateDivergence() {
             //   为什么需要 #2：飞机在软发散期间可能漂到了新位置，点云回来时若 ICP 把新观测错配到
             //   冻结的旧地图上，effect_feat_num 也可能很高，但匹配残差会显著大于平时（几 cm vs <1cm）。
             const bool eff_ok = (effect_feat_num_ >= div_recover_eff_pts_);
-            const bool resid_ok = (residual_mean > 0.0 && residual_mean <= div_recover_residual_max_);
+            const bool resid_ok = std::isfinite(residual_mean) &&
+                                  residual_mean <= div_recover_residual_max_;
             if (eff_ok && resid_ok) {
                 ++high_eff_consecutive_;
                 if (high_eff_consecutive_ >= div_recover_consecutive_) {
@@ -964,9 +1562,8 @@ void LaserMapping::CheckAndUpdateDivergence() {
                 }
             } else {
                 // 任一指标不达标都视为「未恢复」，归零恢复计数；防止「3 帧好 + 1 帧坏 + 3 帧好」抖动通过
-                if (!eff_ok || residual_mean > div_recover_residual_max_) {
-                    high_eff_consecutive_ = 0;
-                }
+                // 无条件清零可同时覆盖 NaN 残差；旧写法对 NaN 的比较恒为 false，会错误保留旧计数。
+                high_eff_consecutive_ = 0;
             }
         }
     }
@@ -994,7 +1591,7 @@ static inline Eigen::Quaterniond ExpQuat(const Eigen::Vector3d &phi) {
 void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg) {
     // APEX：任一档发散且动作为 stop_pub → 高频里程计与主里程计同步静默
     // 注意 soft_diverged_ / hard_diverged_ 由 LiDAR 帧路径写、IMU 帧路径只读，单线程 spin 下无需加锁
-    if (IsDiverged() && divergence_action_ == DivergenceAction::kStopPub) {
+    if (ShouldStopOutput()) {
         return;
     }
 
@@ -1003,8 +1600,30 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
     if (!fast_state_.valid || p_imu_ == nullptr || !p_imu_->IMUInited()) {
         return;
     }
+    if (!fast_state_.pos.allFinite() || !fast_state_.vel.allFinite() ||
+        !fast_state_.bg.allFinite() || !fast_state_.ba.allFinite() ||
+        !fast_state_.grav.allFinite() || !fast_state_.rot.coeffs().allFinite() ||
+        !std::isfinite(fast_state_.rot.norm()) || fast_state_.rot.norm() < 1e-6 ||
+        !fast_state_.pose_cov.allFinite() || !fast_state_.twist_cov.allFinite()) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        LOG(ERROR) << "[high-rate-odom] invalid mirror state; stop publishing until next healthy anchor";
+        return;
+    }
 
     const double t = msg->header.stamp.toSec();
+    if (last_lidar_anchor_time_ < 0.0 ||
+        t - last_lidar_anchor_time_ > odom_imu_max_anchor_age_) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        last_imu_integrate_time_ = -1.0;
+        if (!anchor_timeout_logged_) {
+            LOG(ERROR) << "[high-rate-odom] LiDAR anchor age exceeded "
+                       << odom_imu_max_anchor_age_ << " s; stop /Odometry_imu until a healthy LiDAR update";
+            anchor_timeout_logged_ = true;
+        }
+        return;
+    }
     if (last_imu_integrate_time_ < 0) {
         last_imu_integrate_time_ = t;
         return;
@@ -1039,6 +1658,12 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
     // 当前 IMU 已扣零偏的角速度与机体系比力（不带重力）
     const Eigen::Vector3d acc_body_curr = acc_raw - fast_state_.ba;
     const Eigen::Vector3d omega_curr = gyr_raw - fast_state_.bg;
+    if (!acc_body_curr.allFinite() || !omega_curr.allFinite()) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        LOG(ERROR) << "[high-rate-odom] non-finite bias-corrected IMU; invalidate mirror state";
+        return;
+    }
 
     // ===== 中点积分（Midpoint）=====
     // 思路：用前一拍与当前拍 IMU 的「平均」做角速度 / 比力，且把比力转世界系时使用「半步姿态」(rot_mid)，
@@ -1069,6 +1694,13 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
 
     // 姿态做整步更新：rot_{k+1} = rot_k * Exp(omega_avg * dt)
     fast_state_.rot = (fast_state_.rot * ExpQuat(omega_avg * dt)).normalized();
+    if (!fast_state_.pos.allFinite() || !fast_state_.vel.allFinite() ||
+        !fast_state_.rot.coeffs().allFinite()) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        LOG(ERROR) << "[high-rate-odom] propagation produced non-finite state; stop publishing";
+        return;
+    }
 
     fast_state_.time = t;
     last_imu_integrate_time_ = t;
@@ -1084,13 +1716,36 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
     const Eigen::Vector3d pos_snap = fast_state_.pos;
     const Eigen::Quaterniond rot_snap = fast_state_.rot;
     const Eigen::Vector3d vel_snap = fast_state_.vel;
+    Eigen::Matrix<double, 6, 6> pose_cov_snap = fast_state_.pose_cov;
+    Eigen::Matrix<double, 6, 6> twist_cov_snap = fast_state_.twist_cov;
+    const double anchor_age = std::max(0.0, t - last_lidar_anchor_time_);
+    for (int i = 0; i < 3; ++i) {
+        pose_cov_snap(i, i) =
+            std::max(pose_cov_snap(i, i), odom_imu_pos_cov_floor_) +
+            odom_imu_pos_cov_growth_ * anchor_age;
+        pose_cov_snap(i + 3, i + 3) =
+            std::max(pose_cov_snap(i + 3, i + 3), odom_imu_rot_cov_floor_) +
+            odom_imu_rot_cov_growth_ * anchor_age;
+        twist_cov_snap(i, i) =
+            std::max(twist_cov_snap(i, i), odom_imu_vel_cov_floor_) +
+            odom_imu_vel_cov_growth_ * anchor_age;
+    }
+    if (!pose_cov_snap.allFinite() || !twist_cov_snap.allFinite()) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        LOG(ERROR) << "[high-rate-odom] covariance inflation produced invalid values";
+        return;
+    }
     lk.unlock();
 
-    PublishOdometryIMU(msg->header.stamp, pos_snap, rot_snap, vel_snap);
+    PublishOdometryIMU(msg->header.stamp, pos_snap, rot_snap, vel_snap,
+                       pose_cov_snap, twist_cov_snap);
 }
 
 void LaserMapping::PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vector3d &pos,
-                                      const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel) {
+                                      const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel,
+                                      const Eigen::Matrix<double, 6, 6> &pose_cov,
+                                      const Eigen::Matrix<double, 6, 6> &twist_cov) {
     // 注意：本函数不再读 fast_state_，全部走调用方传入的快照，避免 publish() IO 阻塞 fast_state_mtx_。
     odom_imu_msg_.header.frame_id = tf_world_frame_;
     odom_imu_msg_.child_frame_id = tf_imu_frame_;
@@ -1106,6 +1761,15 @@ void LaserMapping::PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vecto
     odom_imu_msg_.twist.twist.linear.x = vel.x();
     odom_imu_msg_.twist.twist.linear.y = vel.y();
     odom_imu_msg_.twist.twist.linear.z = vel.z();
+    odom_imu_msg_.twist.twist.angular.x = 0.0;
+    odom_imu_msg_.twist.twist.angular.y = 0.0;
+    odom_imu_msg_.twist.twist.angular.z = 0.0;
+    for (int row = 0; row < 6; ++row) {
+        for (int col = 0; col < 6; ++col) {
+            odom_imu_msg_.pose.covariance[row * 6 + col] = pose_cov(row, col);
+            odom_imu_msg_.twist.covariance[row * 6 + col] = twist_cov(row, col);
+        }
+    }
     if (pub_odom_imu_) {
         pub_odom_imu_.publish(odom_imu_msg_);
     }

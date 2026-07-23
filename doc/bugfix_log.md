@@ -23,8 +23,9 @@
 
 - 维护一个与主 EKF **完全独立**的轻量镜像状态 `FastOdomState`（pos / rot / vel / bg / ba / grav + 上一拍 IMU 缓存）。
 - 每帧 LiDAR 更新完 iEKF 后，把主 EKF 的 `state_point_` 复制进镜像态，同时把 `last_imu_integrate_time_` 重置到 `lidar_end_time_`，并把 `has_prev_imu` 置为 false（bias 已变，旧缓存失效）。
-- 每收一条 IMU，在镜像态上做**中点法**前向积分（midpoint integration, no covariance），立即发布 `/Odometry_imu`。
-- 不广播高频 TF，不填协方差，避免 TF 树冲突和下游二次融合歧义。
+- 每收一条 IMU，在镜像态上做**中点法**前向积分，并以 LiDAR anchor 的 EKF 协方差为
+  基线按外推时间保守增大，立即发布 `/Odometry_imu`。
+- 不广播高频 TF；填写位姿/世界系速度协方差，避免默认全零被下游误认为完美测量。
 
 #### 中点积分细节
 
@@ -49,7 +50,7 @@
 
 ---
 
-## Part 3. 上游 Bug：`PublishOdometry` 协方差与 publish 顺序错位
+## Part 3. 上游 Bug：`PublishOdometry` 协方差发布顺序与索引
 
 **位置**：`src/laser_mapping.cc::PublishOdometry`
 
@@ -67,7 +68,13 @@ for (int i = 0; i < 6; i++) {                    // ← 然后才填 covariance
 
 ROS publisher 在 `publish()` 内同步序列化消息字节，所以每帧实际发出去的协方差是**上一帧**写入的。下游若依赖 `pose.covariance` 做融合判断，会拿到滞后 1 帧（≈ 50 ms）的协方差。
 
-**修复**：把 publish 调用挪到协方差填完之后。一行改动，零行为风险。
+**修复**：
+
+1. 把 publish 调用挪到协方差填完之后；
+2. 按 IKFoM 的真实顺序 `position[0..2], rotation[3..5]` 复制前 6×6 块。
+
+旧映射还把位置和姿态索引互换，使“位置协方差发散检测”实际检查到姿态块；现已同步修正
+主 `/Odometry`、高频 `/Odometry_imu` 与 `CheckAndUpdateDivergence()`。
 
 ---
 
@@ -268,23 +275,129 @@ divergence:
 
 ---
 
+## No Effective Points 严格失效保护
+
+### 触发机理
+
+`No Effective Points` 不代表输入点云为空，而是当前扫描中的点全部在以下阶段被拒绝：
+
+1. `no_neighbor`：iVox 中不足 3 个近邻；
+2. `plane_fail`：近邻足够，但无法拟合可靠平面；
+3. `residual_fail`：平面成立，但点面残差门限未通过。
+
+此时 `ekfom_data.valid=false`，本帧没有 LiDAR 校正，状态仅靠 IMU 预测。若继续按漂移状态
+写入地图，容易形成「匹配失败 → IMU 漂移 → 地图污染 → 更难匹配」的正反馈。
+
+代码现在为每个点记录独立失败原因，再在并行循环结束后顺序汇总。低有效点帧会输出：
+
+```text
+[lidar-match] total=1200 effective=0 no_neighbor=1050 plane_fail=100 residual_fail=50 (No Effective Points)
+```
+
+控制逻辑直接读取 `effect_feat_num_`，不会解析日志字符串。
+
+### 严格模式参数
+
+```yaml
+divergence:
+    fail_stop_en: false
+    startup_grace_sec: 3.0
+    no_effective_consecutive: 3
+```
+
+- `fail_stop_en=false`：保留现有 v1.2 行为，兼容原配置。
+- `fail_stop_en=true`：启用严格失效模式；触发后永久停发 `/Odometry` 和 `/Odometry_imu`，
+  永久冻结地图并跳过高频 anchor，不考虑 `action` 或 `soft_recovery_en`，只有重启节点可清除。
+- `startup_grace_sec=3.0`：从第一帧地图建立开始计时。宽限期内零有效点不触发永久停发，
+  但对应坏帧仍禁止写入 iVox。NaN、Inf、超速和协方差异常不受宽限期保护。
+- `no_effective_consecutive=3`：宽限期后连续 3 个 LiDAR 帧零有效点即永久关断；
+  中间出现非零有效点会清零该计数。
+- 若尚有少量有效点但持续低于 `min_eff_pts`，仍使用 `min_eff_consecutive` 慢触发；
+  严格模式下该触发同样直接永久关断，不进入自动恢复。
+
+### 输出与地图的一致关断
+
+`ShouldStopOutput()` 统一控制主里程计、高频里程计和高频 anchor；地图保护使用同一关断结果。
+严格模式下，单帧零有效点会立即禁止本帧 `MapIncremental()`，达到连续阈值后则永久冻图。
+节点不会主动退出，避免 launch 在飞行中自动重启并重新初始化；对下游表现为定位源永久超时。
+
+### 回退方式
+
+将 `fail_stop_en` 设为 `false` 即完全回到原 v1.2 软/硬发散状态机；将
+`divergence/enable` 设为 `false` 则关闭全部 APEX 发散保护。
+
+---
+
 ## 机载验收路径
 
 1. `rostopic hz /Odometry` 应 ≈ 20 Hz（未变）。
 2. `rostopic hz /Odometry_imu` 应 ≈ 200 Hz。
 3. `rostopic echo /tf` 仍只有一个 20 Hz 的 `camera_init → body` 变换。
 4. 打印 `ivox_->NumValidGrids()`（现已常态输出到 `[mapping]` 日志行），长时飞行后应在 `ivox_capacity` 附近稳定，不再线性上升。
-5. 把 `config/mid360.yaml` 里的 `odom_imu_pub_en` 改为 `false` 后，`/Odometry_imu` 消失，其它行为与上游完全一致；修复 Bug #1~#3 对行为的净效果只体现在**近距离点会被 `blind_` 正确过滤**，长期建图质量改善，其它无感知。
+5. 断开 LiDAR 超过 `odom_imu_max_anchor_age` 后，`/Odometry_imu` 必须停止；只有健康 LiDAR
+   匹配重新完成后才恢复 anchor。
+6. 注入空点云、空 IMU 同步包、NaN/Inf、IMU/LiDAR 时间回跳，确认旧点云不会复用，
+   且时间回跳会永久停发直至节点重启。
 
 ---
 
-## 未修复的已知问题（风险评估：实战可忽略）
+## v1.3 飞行安全阻断项修复
 
-以下问题已排查到但本次未动，出于"改动面最小"原则保留：
+### 地图与同步
+
+- `IVox::AddPoints()` 改为顺序写入，消除 `unseq` 同时修改哈希表、LRU 链表和 voxel
+  点容器的未定义行为。`ObsModel` 查询仍保留并行纯读。
+- LiDAR 点云队列与时间队列必须等长；时间回跳或队列错位被视为 sticky 传感器时间故障，
+  节点不自动重置 EKF，而是永久停发等待 disarmed 后外层重启。
+- `SyncPackages()` 只有在当前扫描确实收集到 IMU 时才提交；`ImuProcess::Process()` 和
+  `Run()` 均会先清空输出，彻底阻止上一帧点云复用。
+
+### 高频里程计失效边界
+
+- 新增 `publish/odom_imu_max_anchor_age`。超过最后一次健康 LiDAR iEKF 更新后立即停发
+  `/Odometry_imu`，不再无限纯 IMU 外推。
+- 空点云、少于 5 个降采样点、零有效点和持续低有效点进入同一严格失效计数；
+  早退帧不得 anchor、入图或发布旧状态。
+- 高频位姿/速度协方差从主 EKF anchor 快照，并随纯 IMU 外推时间保守增长。
+- 为兼容现有 `vins_to_mavros`，`/Odometry_imu.twist.linear` 继续表示**世界系速度**。
+  这不是 `nav_msgs/Odometry` 的标准 child-frame twist 语义；配置必须显式写
+  `odom_imu_velocity_frame: "world"`，转发节点必须按世界系处理，禁止直接接通用融合器。
+
+### 初始化、输入与资源
+
+- IMU 初始化改为连续静止窗口，必须同时满足样本数、持续时间、陀螺均值/标准差和
+  加速度标准差/模长；移动窗口会被拒绝并重新计时。由于纯 IMU 无法区分重力与恒定
+  线加速度，MID360 机载配置还要求 `/faster_lio/imu_init_stationary` 外部确认：
+  飞控桥只能在 `disarmed && landed` 时发布 `std_msgs/Bool=true`，其他状态发布 false。
+  没有确认时 LIO 保持未初始化且不发布。
+- 所有 IMU 和雷达入口过滤 NaN/Inf；Velodyne/Hesai 补齐空帧与 ring 越界保护。
+- 参数错误不再静默修正或退回 `warn`；外参维度/旋转矩阵、滤波尺寸、队列、发散阈值等
+  任一非法时 `InitROS()` 失败，在线节点以非零状态退出。
+- ROS 与内部传感器队列均有界，过载时丢旧保新并失效高频 anchor。
+- 机载配置关闭 PCD、路径和调试点云，启用 `stop_pub + fail_stop` 并关闭自动软恢复。
+- 修正主/高频里程计及发散检测的 IKFoM 协方差索引：状态顺序为
+  `position[0..2], rotation[3..5], velocity[12..14]`；头文件实现补 `inline`，避免多翻译
+  单元链接时的 ODR/multiple-definition 风险。
+
+地面手动验证可在确认飞机完全静止且未解锁后临时执行：
+
+```bash
+rostopic pub -r 10 /faster_lio/imu_init_stationary std_msgs/Bool "data: true"
+```
+
+正式机载不能使用永久 `true` 发布器，必须由飞控状态桥动态生成。
+
+### 回滚说明
+
+这些改动属于安全不变量，不建议整体回滚。若只需关闭高频输出，可设置
+`publish/odom_imu_pub_en: false`；这不会关闭时间轴、输入有限性、iVox 顺序写和参数校验。
+
+---
+
+## 仍需关注的非阻断问题
 
 - `LoadParamsFromYAML` 中 `cube_side_length` 用 `int` 读、`gyr_cov/acc_cov/*` 用 `float` 读，与 `LoadParams` 的 `double` 不一致。**机载走 ROS 在线模式（`LoadParams` 路径）不会触发。**
 - `UndistortPcl` 结尾处 `dt = note * (pcl_end_time - imu_end_time)` 的负 `note` 分支，在 IMU 频率足够高时偏差 < 一个 IMU 周期，对 MID360 200 Hz IMU 可忽略。
-- Velodyne / Hesai Handler 里 `yaw_first / yaw_end / layer_first` 为历史遗留死代码，不影响功能。
 - `IMUCallBack` 里的 `publish_count_` 变量名误导（实际是"IMU 接收次数"），未被任何代码使用。
 
-如需进一步收紧，可在后续迭代中补修。
+上述项目不属于本轮阻断/高风险范围，仍需在 Linux ROS 实机构建与故障注入后再决定是否调整。

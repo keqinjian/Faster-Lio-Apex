@@ -255,7 +255,10 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointVector& cloud, 
 
 template <int dim, IVoxNodeType node_type, typename PointType>
 void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add) {
-    std::for_each(std::execution::unseq, points_to_add.begin(), points_to_add.end(), [this](const auto& pt) {
+    // grids_map_、grids_cache_ 以及 voxel 内 points_ 都会在循环体内被修改。
+    // unseq 允许编译器交错/向量化多个迭代，对这些共享容器执行 insert/splice/push
+    // 属于未定义行为，可能随机破坏地图。地图写入必须保持顺序；KNN 纯读仍可并行。
+    for (const auto& pt : points_to_add) {
         auto key = Pos2Grid(ToEigen<float, dim>(pt));
 
         auto iter = grids_map_.find(key);
@@ -277,7 +280,7 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add
             grids_cache_.splice(grids_cache_.begin(), grids_cache_, iter->second);
             grids_map_[key] = grids_cache_.begin();
         }
-    });
+    }
 }
 
 template <int dim, IVoxNodeType node_type, typename PointType>
