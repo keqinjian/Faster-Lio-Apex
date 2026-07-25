@@ -394,45 +394,10 @@ rostopic pub -r 10 /faster_lio/imu_init_stationary std_msgs/Bool "data: true"
 
 ---
 
-## 高频里程计调度与实时性加固
-
-飞行日志中 `/Odometry_imu` 的延迟基线约为 2–8 ms，但会周期性尖峰到 30–50 ms。根因是
-原在线循环用同一线程依次执行 `ros::spinOnce()` 和 LiDAR `Run()`：IEKF、近邻搜索及增量
-建图运行期间，200 Hz IMU 回调无法执行，结束后才集中处理带旧时间戳的积压消息。
-
-本轮改动：
-
-- IMU subscriber 使用独立 `ros::CallbackQueue` 和单线程 `ros::AsyncSpinner`；LiDAR、外部静止
-  确认和 `kf_/iVox` 仍由原主线程串行处理。
-- 专用 IMU 线程不再读取会被主线程修改的 `ImuProcess`；加速度比例在每次健康 LiDAR anchor
-  时写入受 `fast_state_mtx_` 保护的快照。
-- LiDAR IEKF 计算期间 IMU 线程可继续实时外推和发布；新 anchor 到来时按
-  `buffer -> output -> fast_state` 固定锁顺序回到扫描末时刻，并重放缓冲区中的未来 IMU，
-  避免并发版直接回拨状态而漏积分已经发布过的样本。每次 anchor/失效同时递增状态代次，
-  最终发布门会丢弃重锚前生成但延后到达的旧快照。
-- 发散标志与软件时间差改为原子变量；IMU 时间回跳线程不再并发清理主线程正在使用的
-  `measures_`。
-- 新增统一输出门，严格串行化时间故障/发散停发状态切换与最终里程计发布、路径/点云发布、
-  地图写入，消除“检查通过后、实际操作前”故障状态改变的并发窗口。
-- `/Odometry_imu` publisher 队列由 20 降为 2，过载时丢旧保新，避免制造约 100 ms 的
-  ROS 发送积压；IMU ROS 入口队列限制为 50。
-- 每帧 mapping INFO 日志改为每 10 帧一次；Timer 使用单调时钟并最多保留 4096 个原始样本，
-  同时继续累计全程平均值，防止长航时 vector 无界扩容。
-- 删除没有控制作用、且多线程后会形成共享写入的 `publish_count_`。
-- `Finish()` 和析构函数都先停止 IMU spinner，避免退出保存阶段继续发布或访问已销毁状态。
-
-实机验收重点：
-
-1. `rostopic hz /Odometry_imu` 应稳定接近 IMU 输入频率，不再每个 LiDAR 帧周期出现空洞；
-2. 记录 `ros::Time::now() - msg.header.stamp` 的 P99/最大值，并与改动前同航线比较；
-3. PX4 `Visual Odometry Latency` 的 30–50 ms 周期尖峰应显著减少；
-4. 若仍有尖峰，继续检查 MAVROS/MAVLink 调度、CPU 降频及网卡 IRQ，而不是改写测量时间戳。
-
----
-
 ## 仍需关注的非阻断问题
 
 - `LoadParamsFromYAML` 中 `cube_side_length` 用 `int` 读、`gyr_cov/acc_cov/*` 用 `float` 读，与 `LoadParams` 的 `double` 不一致。**机载走 ROS 在线模式（`LoadParams` 路径）不会触发。**
 - `UndistortPcl` 结尾处 `dt = note * (pcl_end_time - imu_end_time)` 的负 `note` 分支，在 IMU 频率足够高时偏差 < 一个 IMU 周期，对 MID360 200 Hz IMU 可忽略。
+- `IMUCallBack` 里的 `publish_count_` 变量名误导（实际是"IMU 接收次数"），未被任何代码使用。
 
 上述项目不属于本轮阻断/高风险范围，仍需在 Linux ROS 实机构建与故障注入后再决定是否调整。

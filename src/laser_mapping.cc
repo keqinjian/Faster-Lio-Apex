@@ -26,11 +26,6 @@ bool LaserMapping::InitROS(ros::NodeHandle &nh) {
         [this](state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data) { ObsModel(s, ekfom_data); },
         options::NUM_MAX_ITERATIONS, epsi.data());
 
-    // 所有状态和发布器完成初始化后再启动专用 IMU 线程，避免构造期回调。
-    imu_spinner_.reset(new ros::AsyncSpinner(1, &imu_callback_queue_));
-    imu_spinner_->start();
-    LOG(INFO) << "Dedicated IMU callback thread started for high-rate odometry";
-
     return true;
 }
 
@@ -580,15 +575,8 @@ void LaserMapping::SubAndPubToROS(ros::NodeHandle &nh) {
             [this](const sensor_msgs::PointCloud2::ConstPtr &msg) { StandardPCLCallBack(msg); });
     }
 
-    ros::NodeHandle imu_nh(nh);
-    imu_nh.setCallbackQueue(&imu_callback_queue_);
-    // 专用线程正常情况下不会积压；ROS 入口队列仍限制为约 0.25 s @ 200 Hz，
-    // 过载时丢旧数据，禁止把秒级陈旧 IMU 依次发布给飞控。
-    const uint32_t imu_ros_queue_size =
-        static_cast<uint32_t>(std::min<std::size_t>(max_imu_buffer_size_, 50));
-    sub_imu_ = imu_nh.subscribe<sensor_msgs::Imu>(
-        imu_topic, imu_ros_queue_size,
-        [this](const sensor_msgs::Imu::ConstPtr &msg) { IMUCallBack(msg); });
+    sub_imu_ = nh.subscribe<sensor_msgs::Imu>(imu_topic, static_cast<uint32_t>(max_imu_buffer_size_),
+                                              [this](const sensor_msgs::Imu::ConstPtr &msg) { IMUCallBack(msg); });
     if (imu_init_require_external_stationary_) {
         sub_imu_init_stationary_ = nh.subscribe<std_msgs::Bool>(
             imu_init_stationary_topic_, 1,
@@ -620,8 +608,7 @@ void LaserMapping::SubAndPubToROS(ros::NodeHandle &nh) {
     pub_path_ = nh.advertise<nav_msgs::Path>("/path", 2);
     // APEX：仅当 odom_imu_pub_en 为真时注册发布器，避免无效话题与下游误订阅
     if (odom_imu_pub_en_) {
-        // 高频控制链路只保留最新消息；20 深度在下游暂时变慢时可制造约 100 ms 的陈旧积压。
-        pub_odom_imu_ = nh.advertise<nav_msgs::Odometry>(odom_imu_topic_, 2);
+        pub_odom_imu_ = nh.advertise<nav_msgs::Odometry>(odom_imu_topic_, 20);
         LOG(INFO) << "High-freq IMU odometry enabled, topic: " << odom_imu_topic_
                   << "; twist.linear frame=world (APEX compatibility, non-standard nav_msgs convention)";
     }
@@ -632,21 +619,8 @@ LaserMapping::LaserMapping() {
     p_imu_.reset(new ImuProcess());
 }
 
-LaserMapping::~LaserMapping() {
-    // 必须先停止专用回调线程，再销毁它会访问的状态和点云。
-    if (imu_spinner_) {
-        imu_spinner_->stop();
-    }
-    imu_callback_queue_.clear();
-    scan_down_body_ = nullptr;
-    scan_undistort_ = nullptr;
-    scan_down_world_ = nullptr;
-    LOG(INFO) << "laser mapping deconstruct";
-}
-
 void LaserMapping::InvalidateFastState() {
     std::lock_guard<std::mutex> lk(fast_state_mtx_);
-    ++fast_state_generation_;
     fast_state_.valid = false;
     fast_state_.has_prev_imu = false;
     fast_state_.time = -1.0;
@@ -661,9 +635,6 @@ void LaserMapping::ClearCurrentMeasure() {
 }
 
 void LaserMapping::LatchSensorTimeFault(const char *reason) {
-    // 先公布 pending，避免故障线程等待输出门时主线程抢先开始下一次发布/地图写入。
-    sensor_time_fault_pending_.store(true);
-    std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
     const bool was_faulted = sensor_time_fault_.exchange(true);
     InvalidateFastState();
     if (!was_faulted) {
@@ -673,7 +644,6 @@ void LaserMapping::LatchSensorTimeFault(const char *reason) {
 }
 
 void LaserMapping::HandleLidarObservationFailure(const char *reason) {
-    std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
     effect_feat_num_ = 0;
     match_no_neighbor_num_ = static_cast<int>(scan_down_body_ ? scan_down_body_->size() : 0);
     match_plane_fail_num_ = 0;
@@ -779,13 +749,7 @@ void LaserMapping::Run() {
         for (int i = 0; i < cur_pts; i++) {
             PointBodyToWorld(&scan_down_body_->points[i], &scan_down_world_->points[i]);
         }
-        {
-            std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
-            if (ShouldStopOutput()) {
-                return;
-            }
-            ivox_->AddPoints(scan_down_world_->points);
-        }
+        ivox_->AddPoints(scan_down_world_->points);
         first_lidar_time_ = measures_.lidar_bag_time_;
         flg_first_scan_ = false;
         return;
@@ -824,23 +788,12 @@ void LaserMapping::Run() {
                 !divergence_check_en_ || effect_feat_num_ >= div_min_eff_pts_;
             if (odom_imu_pub_en_ && flg_EKF_inited_ && anchor_observation_healthy && !ShouldStopOutput()) {
                 const auto P = kf_.get_P();
-                const double mean_acc_norm = p_imu_->GetMeanAcc().norm();
-                if (!P.allFinite() || !std::isfinite(mean_acc_norm) || mean_acc_norm < 1e-6) {
-                    {
-                        std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
-                        hard_diverged_ = true;
-                        InvalidateFastState();
-                    }
-                    LOG(ERROR) << "[high-rate-odom] invalid EKF covariance/IMU scale; reject LiDAR anchor";
+                if (!P.allFinite()) {
+                    hard_diverged_ = true;
+                    InvalidateFastState();
+                    LOG(ERROR) << "[high-rate-odom] non-finite EKF covariance; reject LiDAR anchor";
                 } else {
-                    // 独立 IMU 线程可能已把镜像状态推进到 lidar_end_time_ 之后。按固定锁顺序
-                    // buffer -> output -> fast 暂停新 IMU/旧快照发布，先回到新 LiDAR anchor，
-                    // 再重放队列中的未来 IMU；
-                    // 否则直接回拨会丢失 IEKF 计算期间已经消费过的 5~10 个 IMU 样本。
-                    std::lock_guard<std::mutex> buffer_lk(mtx_buffer_);
-                    std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
-                    std::lock_guard<std::mutex> fast_lk(fast_state_mtx_);
-                    ++fast_state_generation_;
+                    std::lock_guard<std::mutex> lk(fast_state_mtx_);
                     fast_state_.pos = state_point_.pos;
                     fast_state_.rot = Eigen::Quaterniond(state_point_.rot.matrix()).normalized();
                     fast_state_.vel = state_point_.vel;
@@ -848,8 +801,6 @@ void LaserMapping::Run() {
                     fast_state_.ba = state_point_.ba;
                     fast_state_.grav =
                         Eigen::Vector3d(state_point_.grav[0], state_point_.grav[1], state_point_.grav[2]);
-                    // p_imu_ 仅由 LiDAR 主线程访问；专用 IMU 线程只读取这份受锁保护的比例快照。
-                    fast_state_.acc_scale = common::G_m_s2 / mean_acc_norm;
 
                     // nav_msgs/PoseWithCovariance 与 IKFoM 前 6 维顺序均为
                     // [position(0..2), rotation(3..5)]。
@@ -870,14 +821,6 @@ void LaserMapping::Run() {
                     // anchor 后 bias 已被 EKF 更新，旧的 (omega_prev, acc_body_prev) 不再适用，需失效
                     fast_state_.has_prev_imu = false;
                     last_imu_integrate_time_ = lidar_end_time_;
-                    for (const auto &future_imu : imu_buffer_) {
-                        if (future_imu->header.stamp.toSec() > lidar_end_time_ &&
-                            !PropagateFastStateLocked(future_imu)) {
-                            if (!fast_state_.valid) {
-                                break;
-                            }
-                        }
-                    }
                 }
             }
         },
@@ -889,22 +832,11 @@ void LaserMapping::Run() {
     const bool freeze_map = ShouldStopOutput() ||
                             (divergence_check_en_ && div_fail_stop_en_ && effect_feat_num_ == 0);
     if (!freeze_map) {
-        Timer::Evaluate(
-            [&, this]() {
-                std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
-                if (!ShouldStopOutput() &&
-                    !(divergence_check_en_ && div_fail_stop_en_ && effect_feat_num_ == 0)) {
-                    MapIncremental();
-                }
-            },
-            "    Incremental Mapping");
+        Timer::Evaluate([&, this]() { MapIncremental(); }, "    Incremental Mapping");
     }
 
-    // 机载只需低频健康摘要；逐帧同步日志可能触发磁盘/终端 IO 抖动并阻塞主线程。
-    LOG_EVERY_N(INFO, 10) << "[ mapping ]: In num: " << scan_undistort_->points.size()
-                          << " downsamp " << cur_pts
-                          << " Map grid num: " << ivox_->NumValidGrids()
-                          << " effect num : " << effect_feat_num_;
+    LOG(INFO) << "[ mapping ]: In num: " << scan_undistort_->points.size() << " downsamp " << cur_pts
+              << " Map grid num: " << ivox_->NumValidGrids() << " effect num : " << effect_feat_num_;
 
     // 发散/时间轴故障时，主里程计、路径及调试点云统一静默，避免下游误用旧状态。
     if (ShouldStopOutput()) {
@@ -912,35 +844,29 @@ void LaserMapping::Run() {
         return;
     }
 
-    // 最终检查与实际发布处于同一个门内；异步时间故障只能发生在整批发布之前或之后，
-    // 不会在 stop 条件已锁定后继续发出同帧的路径/点云。
-    {
-        std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
-        if (!ShouldStopOutput()) {
-            if (run_in_offline_) {
-                if (pcd_save_en_) {
-                    PublishFrameWorld();
-                }
-                if (path_save_en_) {
-                    PublishPath(pub_path_);
-                }
-            } else {
-                if (pub_odom_aft_mapped_) {
-                    PublishOdometry(pub_odom_aft_mapped_);
-                }
-                if (path_pub_en_ || path_save_en_) {
-                    PublishPath(pub_path_);
-                }
-                if (scan_pub_en_ || pcd_save_en_) {
-                    PublishFrameWorld();
-                }
-                if (scan_pub_en_ && scan_body_pub_en_) {
-                    PublishFrameBody(pub_laser_cloud_body_);
-                }
-                if (scan_pub_en_ && scan_effect_pub_en_) {
-                    PublishFrameEffectWorld(pub_laser_cloud_effect_world_);
-                }
-            }
+    // publish or save map pcd
+    if (run_in_offline_) {
+        if (pcd_save_en_) {
+            PublishFrameWorld();
+        }
+        if (path_save_en_) {
+            PublishPath(pub_path_);
+        }
+    } else {
+        if (pub_odom_aft_mapped_) {
+            PublishOdometry(pub_odom_aft_mapped_);
+        }
+        if (path_pub_en_ || path_save_en_) {
+            PublishPath(pub_path_);
+        }
+        if (scan_pub_en_ || pcd_save_en_) {
+            PublishFrameWorld();
+        }
+        if (scan_pub_en_ && scan_body_pub_en_) {
+            PublishFrameBody(pub_laser_cloud_body_);
+        }
+        if (scan_pub_en_ && scan_effect_pub_en_) {
+            PublishFrameEffectWorld(pub_laser_cloud_effect_world_);
         }
     }
 
@@ -1032,9 +958,8 @@ void LaserMapping::LivoxPCLCallBack(const livox_ros_driver::CustomMsg::ConstPtr 
             if (time_sync_en_ && !timediff_set_flg_ && abs(last_timestamp_lidar_ - last_timestamp_imu_) > 1 &&
                 !imu_buffer_.empty()) {
                 timediff_set_flg_ = true;
-                const double timediff = last_timestamp_lidar_ + 0.1 - last_timestamp_imu_;
-                timediff_lidar_wrt_imu_.store(timediff);
-                LOG(INFO) << "Self sync IMU and LiDAR, time diff is " << timediff;
+                timediff_lidar_wrt_imu_ = last_timestamp_lidar_ + 0.1 - last_timestamp_imu_;
+                LOG(INFO) << "Self sync IMU and LiDAR, time diff is " << timediff_lidar_wrt_imu_;
             }
 
             PointCloudType::Ptr ptr(new PointCloudType());
@@ -1060,6 +985,7 @@ void LaserMapping::LivoxPCLCallBack(const livox_ros_driver::CustomMsg::ConstPtr 
 }
 
 void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
+    publish_count_++;
     const auto &acc = msg_in->linear_acceleration;
     const auto &gyr = msg_in->angular_velocity;
     if (!std::isfinite(msg_in->header.stamp.toSec()) ||
@@ -1071,9 +997,8 @@ void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
     }
     sensor_msgs::Imu::Ptr msg(new sensor_msgs::Imu(*msg_in));
 
-    const double timediff = timediff_lidar_wrt_imu_.load();
-    if (std::abs(timediff) > 0.1 && time_sync_en_) {
-        msg->header.stamp = ros::Time().fromSec(timediff + msg_in->header.stamp.toSec());
+    if (abs(timediff_lidar_wrt_imu_) > 0.1 && time_sync_en_) {
+        msg->header.stamp = ros::Time().fromSec(timediff_lidar_wrt_imu_ + msg_in->header.stamp.toSec());
     }
 
     double timestamp = msg->header.stamp.toSec();
@@ -1085,6 +1010,7 @@ void LaserMapping::IMUCallBack(const sensor_msgs::Imu::ConstPtr &msg_in) {
             lidar_buffer_.clear();
             time_buffer_.clear();
             lidar_pushed_ = false;
+            ClearCurrentMeasure();
             last_timestamp_imu_ = timestamp;
             LatchSensorTimeFault("IMU timestamp moved backwards");
             return;
@@ -1444,7 +1370,6 @@ void LaserMapping::PublishOdometry(const ros::Publisher &pub_odom_aft_mapped) {
 }
 
 void LaserMapping::CheckAndUpdateDivergence() {
-    std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
     // 未启用：清零所有观测质量计数器，保持上游行为。
     if (!divergence_check_en_) {
         low_eff_consecutive_ = 0;
@@ -1663,93 +1588,26 @@ static inline Eigen::Quaterniond ExpQuat(const Eigen::Vector3d &phi) {
     return Eigen::Quaterniond(1.0, 0.5 * phi.x(), 0.5 * phi.y(), 0.5 * phi.z());
 }
 
-bool LaserMapping::PropagateFastStateLocked(const sensor_msgs::Imu::ConstPtr &msg) {
-    if (!fast_state_.valid) {
-        return false;
+void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg) {
+    // APEX：任一档发散且动作为 stop_pub → 高频里程计与主里程计同步静默
+    // 注意 soft_diverged_ / hard_diverged_ 由 LiDAR 帧路径写、IMU 帧路径只读，单线程 spin 下无需加锁
+    if (ShouldStopOutput()) {
+        return;
+    }
+
+    // 用 unique_lock：函数尾部需要在持锁内拷贝快照后再 unlock()，把 publish 留到锁外
+    std::unique_lock<std::mutex> lk(fast_state_mtx_);
+    if (!fast_state_.valid || p_imu_ == nullptr || !p_imu_->IMUInited()) {
+        return;
     }
     if (!fast_state_.pos.allFinite() || !fast_state_.vel.allFinite() ||
         !fast_state_.bg.allFinite() || !fast_state_.ba.allFinite() ||
         !fast_state_.grav.allFinite() || !fast_state_.rot.coeffs().allFinite() ||
         !std::isfinite(fast_state_.rot.norm()) || fast_state_.rot.norm() < 1e-6 ||
-        !std::isfinite(fast_state_.acc_scale) || fast_state_.acc_scale <= 0.0 ||
         !fast_state_.pose_cov.allFinite() || !fast_state_.twist_cov.allFinite()) {
         fast_state_.valid = false;
         fast_state_.has_prev_imu = false;
         LOG(ERROR) << "[high-rate-odom] invalid mirror state; stop publishing until next healthy anchor";
-        return false;
-    }
-
-    const double t = msg->header.stamp.toSec();
-    if (last_imu_integrate_time_ < 0) {
-        last_imu_integrate_time_ = t;
-        return false;
-    }
-    const double dt = t - last_imu_integrate_time_;
-    // 重复/回跳样本完全丢弃；真实大间隔只前移时钟，并让下一拍退化为 Euler。
-    if (dt <= 0.0) {
-        return false;
-    }
-    if (dt > 0.1) {
-        last_imu_integrate_time_ = t;
-        fast_state_.has_prev_imu = false;
-        return false;
-    }
-
-    Eigen::Vector3d acc_raw(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
-    Eigen::Vector3d gyr_raw(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
-    acc_raw *= fast_state_.acc_scale;
-
-    const Eigen::Vector3d acc_body_curr = acc_raw - fast_state_.ba;
-    const Eigen::Vector3d omega_curr = gyr_raw - fast_state_.bg;
-    if (!acc_body_curr.allFinite() || !omega_curr.allFinite()) {
-        fast_state_.valid = false;
-        fast_state_.has_prev_imu = false;
-        LOG(ERROR) << "[high-rate-odom] non-finite bias-corrected IMU; invalidate mirror state";
-        return false;
-    }
-
-    Eigen::Vector3d omega_avg, acc_body_avg;
-    if (fast_state_.has_prev_imu) {
-        omega_avg = 0.5 * (fast_state_.omega_prev + omega_curr);
-        acc_body_avg = 0.5 * (fast_state_.acc_body_prev + acc_body_curr);
-    } else {
-        omega_avg = omega_curr;
-        acc_body_avg = acc_body_curr;
-    }
-
-    const Eigen::Quaterniond dq_half = ExpQuat(omega_avg * (0.5 * dt));
-    const Eigen::Quaterniond rot_mid = (fast_state_.rot * dq_half).normalized();
-    const Eigen::Vector3d acc_world_mid = rot_mid * acc_body_avg + fast_state_.grav;
-    const Eigen::Vector3d vel_new = fast_state_.vel + acc_world_mid * dt;
-    fast_state_.pos += 0.5 * (fast_state_.vel + vel_new) * dt;
-    fast_state_.vel = vel_new;
-    fast_state_.rot = (fast_state_.rot * ExpQuat(omega_avg * dt)).normalized();
-    if (!fast_state_.pos.allFinite() || !fast_state_.vel.allFinite() ||
-        !fast_state_.rot.coeffs().allFinite()) {
-        fast_state_.valid = false;
-        fast_state_.has_prev_imu = false;
-        LOG(ERROR) << "[high-rate-odom] propagation produced non-finite state; stop publishing";
-        return false;
-    }
-
-    fast_state_.time = t;
-    last_imu_integrate_time_ = t;
-    fast_state_.omega_prev = omega_curr;
-    fast_state_.acc_body_prev = acc_body_curr;
-    fast_state_.has_prev_imu = true;
-    return true;
-}
-
-void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg) {
-    // APEX：任一档发散且动作为 stop_pub → 高频里程计与主里程计同步静默
-    // soft_diverged_ / hard_diverged_ 为原子标志，可安全跨 LiDAR/IMU 两线程读取。
-    if (ShouldStopOutput()) {
-        return;
-    }
-
-    // 先持锁推进并生成快照；最终发布前按 output -> fast 顺序重新校验快照代次。
-    std::unique_lock<std::mutex> lk(fast_state_mtx_);
-    if (ShouldStopOutput() || !fast_state_.valid) {
         return;
     }
 
@@ -1766,18 +1624,100 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
         }
         return;
     }
-    if (!PropagateFastStateLocked(msg)) {
+    if (last_imu_integrate_time_ < 0) {
+        last_imu_integrate_time_ = t;
+        return;
+    }
+    const double dt = t - last_imu_integrate_time_;
+    // dt 异常分两类处理，避免「时钟被回跳的脏 IMU 拖坏」：
+    //   1) dt <= 0：时间戳回跳 / 重复（驱动重排序、USB 抖动等）。完全丢弃当前条，
+    //      但 **保留旧时钟**，等待时间戳追上；若直接前移会让下一条正常 IMU 出现
+    //      虚假大 dt 而再被丢弃，导致高频里程计间歇性冻结。
+    //   2) dt > 0.1：合理的大间隔（IMU 真丢包/暂停）。前移时钟，缓存失效，下一条
+    //      走 Forward Euler 兜底 1 步。
+    if (dt <= 0.0) {
+        return;
+    }
+    if (dt > 0.1) {
+        last_imu_integrate_time_ = t;
+        fast_state_.has_prev_imu = false;
         return;
     }
 
-    // 快照生成后暂时释放 fast 锁，让 LiDAR anchor 可以先完成；最终发布时若代次已改变，
-    // 该旧快照会被丢弃而不是在新 anchor 之后发出。
+    const double mean_acc_norm = p_imu_->GetMeanAcc().norm();
+    if (mean_acc_norm < 1e-6) {
+        return;
+    }
+    // 与 imu_processing 中 UndistortPcl 一致：把驱动原始加计缩放到 ~g 量级再减 ba
+    const double acc_scale = common::G_m_s2 / mean_acc_norm;
+
+    Eigen::Vector3d acc_raw(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+    Eigen::Vector3d gyr_raw(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
+    acc_raw *= acc_scale;
+
+    // 当前 IMU 已扣零偏的角速度与机体系比力（不带重力）
+    const Eigen::Vector3d acc_body_curr = acc_raw - fast_state_.ba;
+    const Eigen::Vector3d omega_curr = gyr_raw - fast_state_.bg;
+    if (!acc_body_curr.allFinite() || !omega_curr.allFinite()) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        LOG(ERROR) << "[high-rate-odom] non-finite bias-corrected IMU; invalidate mirror state";
+        return;
+    }
+
+    // ===== 中点积分（Midpoint）=====
+    // 思路：用前一拍与当前拍 IMU 的「平均」做角速度 / 比力，且把比力转世界系时使用「半步姿态」(rot_mid)，
+    //      再用平均世界系加速度推 vel/pos，姿态做整步更新。
+    //   - 与 Forward Euler 相比，旋转/机动场景下减少了「姿态先动 / 比力后转」的半步偏差。
+    //   - anchor 后或 dt 异常后，前一拍缓存失效，本帧自动退化为 Forward Euler，仅 1 步过渡，无跳变。
+    Eigen::Vector3d omega_avg, acc_body_avg;
+    if (fast_state_.has_prev_imu) {
+        omega_avg = 0.5 * (fast_state_.omega_prev + omega_curr);
+        acc_body_avg = 0.5 * (fast_state_.acc_body_prev + acc_body_curr);
+    } else {
+        // 退化分支：等价于原 Forward Euler 行为
+        omega_avg = omega_curr;
+        acc_body_avg = acc_body_curr;
+    }
+
+    // 半步姿态：rot_mid = rot_k * Exp(omega_avg * dt/2)，用于把机体系比力转到「时间中点」的世界系
+    const Eigen::Quaterniond dq_half = ExpQuat(omega_avg * (0.5 * dt));
+    const Eigen::Quaterniond rot_mid = (fast_state_.rot * dq_half).normalized();
+
+    // 时间中点的世界系加速度（机体比力 + 重力）
+    const Eigen::Vector3d acc_world_mid = rot_mid * acc_body_avg + fast_state_.grav;
+
+    // 速度先算新值；位置用「平均速度」推进（数学上 = v_k*dt + 0.5*a*dt^2，但更稳）
+    const Eigen::Vector3d vel_new = fast_state_.vel + acc_world_mid * dt;
+    fast_state_.pos += 0.5 * (fast_state_.vel + vel_new) * dt;
+    fast_state_.vel = vel_new;
+
+    // 姿态做整步更新：rot_{k+1} = rot_k * Exp(omega_avg * dt)
+    fast_state_.rot = (fast_state_.rot * ExpQuat(omega_avg * dt)).normalized();
+    if (!fast_state_.pos.allFinite() || !fast_state_.vel.allFinite() ||
+        !fast_state_.rot.coeffs().allFinite()) {
+        fast_state_.valid = false;
+        fast_state_.has_prev_imu = false;
+        LOG(ERROR) << "[high-rate-odom] propagation produced non-finite state; stop publishing";
+        return;
+    }
+
+    fast_state_.time = t;
+    last_imu_integrate_time_ = t;
+
+    // 缓存当前拍，供下一次中点积分用
+    fast_state_.omega_prev = omega_curr;
+    fast_state_.acc_body_prev = acc_body_curr;
+    fast_state_.has_prev_imu = true;
+
+    // 持锁期内只「快照」当前 fast_state_ 到栈，发布动作放到锁外，避免
+    // ros::Publisher::publish 的序列化/IO 阻塞 anchor 写。当前单线程 spin 不会
+    // 真正并发，但留好接口防止未来切到 AsyncSpinner 时退化。
     const Eigen::Vector3d pos_snap = fast_state_.pos;
     const Eigen::Quaterniond rot_snap = fast_state_.rot;
     const Eigen::Vector3d vel_snap = fast_state_.vel;
     Eigen::Matrix<double, 6, 6> pose_cov_snap = fast_state_.pose_cov;
     Eigen::Matrix<double, 6, 6> twist_cov_snap = fast_state_.twist_cov;
-    const std::uint64_t generation_snap = fast_state_generation_;
     const double anchor_age = std::max(0.0, t - last_lidar_anchor_time_);
     for (int i = 0; i < 3; ++i) {
         pose_cov_snap(i, i) =
@@ -1798,22 +1738,15 @@ void LaserMapping::IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg)
     }
     lk.unlock();
 
-    // 固定 output -> fast 锁序：重锚使用 buffer -> output -> fast，因此旧代次快照
-    // 不可能在新 anchor 完成后才越过发布门。
-    std::lock_guard<std::mutex> output_lk(output_gate_mtx_);
-    std::lock_guard<std::mutex> fast_lk(fast_state_mtx_);
-    if (!ShouldStopOutput() && fast_state_.valid &&
-        generation_snap == fast_state_generation_) {
-        PublishOdometryIMU(msg->header.stamp, pos_snap, rot_snap, vel_snap,
-                           pose_cov_snap, twist_cov_snap);
-    }
+    PublishOdometryIMU(msg->header.stamp, pos_snap, rot_snap, vel_snap,
+                       pose_cov_snap, twist_cov_snap);
 }
 
 void LaserMapping::PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vector3d &pos,
                                       const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel,
                                       const Eigen::Matrix<double, 6, 6> &pose_cov,
                                       const Eigen::Matrix<double, 6, 6> &twist_cov) {
-    // 本函数只使用调用方快照；调用方在发布门内持有 fast_state_mtx_，保证快照代次不被重锚替换。
+    // 注意：本函数不再读 fast_state_，全部走调用方传入的快照，避免 publish() IO 阻塞 fast_state_mtx_。
     odom_imu_msg_.header.frame_id = tf_world_frame_;
     odom_imu_msg_.child_frame_id = tf_imu_frame_;
     odom_imu_msg_.header.stamp = stamp;
@@ -1865,6 +1798,7 @@ void LaserMapping::PublishFrameWorld() {
         laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time_);
         laserCloudmsg.header.frame_id = tf_world_frame_;
         pub_laser_cloud_world_.publish(laserCloudmsg);
+        publish_count_ -= options::PUBFRAME_PERIOD;
     }
 
     /**************** save map ****************/
@@ -1901,6 +1835,7 @@ void LaserMapping::PublishFrameBody(const ros::Publisher &pub_laser_cloud_body) 
     laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time_);
     laserCloudmsg.header.frame_id = "body";
     pub_laser_cloud_body.publish(laserCloudmsg);
+    publish_count_ -= options::PUBFRAME_PERIOD;
 }
 
 void LaserMapping::PublishFrameEffectWorld(const ros::Publisher &pub_laser_cloud_effect_world) {
@@ -1915,6 +1850,7 @@ void LaserMapping::PublishFrameEffectWorld(const ros::Publisher &pub_laser_cloud
     laserCloudmsg.header.stamp = ros::Time().fromSec(lidar_end_time_);
     laserCloudmsg.header.frame_id = tf_world_frame_;
     pub_laser_cloud_effect_world.publish(laserCloudmsg);
+    publish_count_ -= options::PUBFRAME_PERIOD;
 }
 
 void LaserMapping::Savetrajectory(const std::string &traj_file) {
@@ -1980,11 +1916,6 @@ void LaserMapping::PointBodyLidarToIMU(PointType const *const pi, PointType *con
 }
 
 void LaserMapping::Finish() {
-    // 停机保存/打印统计前先终止 IMU 回调，保证退出阶段不再发布或修改共享状态。
-    if (imu_spinner_) {
-        imu_spinner_->stop();
-    }
-
     /**************** save map ****************/
     /* 1. make sure you have enough memories
     /* 2. pcd save will largely influence the real-time performences **/
