@@ -41,6 +41,31 @@ def check_sync_and_covariance_guards() -> None:
     assert "external_stationary_timeout_sec_" in imu_source
 
 
+def check_realtime_scheduling_guards() -> None:
+    header = read("include/laser_mapping.h")
+    source = read("src/laser_mapping.cc")
+    utils = read("include/utils.h")
+    assert "ros::CallbackQueue imu_callback_queue_" in header
+    assert "std::unique_ptr<ros::AsyncSpinner> imu_spinner_" in header
+    assert "std::mutex output_gate_mtx_" in header
+    assert "imu_nh.setCallbackQueue(&imu_callback_queue_)" in source
+    assert "new ros::AsyncSpinner(1, &imu_callback_queue_)" in source
+    assert "advertise<nav_msgs::Odometry>(odom_imu_topic_, 2)" in source
+    assert "fast_state_.acc_scale = common::G_m_s2 / mean_acc_norm" in source
+    assert "PropagateFastStateLocked(future_imu)" in source
+    anchor_lock_begin = source.index("buffer_lk(mtx_buffer_)")
+    anchor_output_lock = source.index("output_lk(output_gate_mtx_)", anchor_lock_begin)
+    anchor_fast_lock = source.index("fast_lk(fast_state_mtx_)", anchor_output_lock)
+    assert anchor_lock_begin < anchor_output_lock < anchor_fast_lock
+    assert "generation_snap == fast_state_generation_" in source
+    assert "std::lock_guard<std::mutex> output_lk(output_gate_mtx_)" in source
+    integrate_begin = source.index("void LaserMapping::IntegrateImuAndPublish")
+    integrate_end = source.index("\nvoid LaserMapping::PublishOdometryIMU", integrate_begin)
+    assert "p_imu_->" not in source[integrate_begin:integrate_end]
+    assert "std::chrono::steady_clock" in utils
+    assert "kMaxRetainedSamples = 4096" in utils
+
+
 def check_all_yaml_is_bounded() -> None:
     for path in (ROOT / "config").glob("*.yaml"):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -91,6 +116,7 @@ def check_fail_stop_scenarios() -> None:
 def main() -> None:
     check_ivox_write_is_sequential()
     check_sync_and_covariance_guards()
+    check_realtime_scheduling_guards()
     check_all_yaml_is_bounded()
     check_fail_stop_scenarios()
     print("safety regression checks: PASS")

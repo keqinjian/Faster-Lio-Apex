@@ -4,11 +4,14 @@
 #include <livox_ros_driver/CustomMsg.h>
 #include <nav_msgs/Path.h>
 #include <pcl/filters/voxel_grid.h>
+#include <ros/callback_queue.h>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <std_msgs/Bool.h>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <memory>
 #include <thread>
 
 #include "imu_processing.hpp"
@@ -29,12 +32,7 @@ class LaserMapping {
 #endif
 
     LaserMapping();
-    ~LaserMapping() {
-        scan_down_body_ = nullptr;
-        scan_undistort_ = nullptr;
-        scan_down_world_ = nullptr;
-        LOG(INFO) << "laser mapping deconstruct";
-    }
+    ~LaserMapping();
 
     /// init with ros
     bool InitROS(ros::NodeHandle &nh);
@@ -77,8 +75,10 @@ class LaserMapping {
 
     /// APEX：每帧 IMU 上对镜像状态做刚体积分并发布（与主 EKF 解耦，不改 kf_）
     void IntegrateImuAndPublish(const sensor_msgs::Imu::ConstPtr &msg);
+    /// 调用方已持 fast_state_mtx_；只推进镜像状态，不发布。用于正常 IMU 回调及 LiDAR anchor 后重放。
+    bool PropagateFastStateLocked(const sensor_msgs::Imu::ConstPtr &msg);
     /// APEX：发布 nav_msgs/Odometry 到 odom_imu_topic_（twist.linear 为世界系线速度）。
-    /// 形参为调用方在持锁内拷贝出的 fast_state_ 快照，避免 publish 的 IO 阻塞 fast_state_mtx_。
+    /// 形参为 fast_state_ 快照；最终发布门会校验 anchor 代次，拒绝重锚后的旧快照。
     void PublishOdometryIMU(const ros::Time &stamp, const Eigen::Vector3d &pos,
                             const Eigen::Quaterniond &rot, const Eigen::Vector3d &vel,
                             const Eigen::Matrix<double, 6, 6> &pose_cov,
@@ -146,6 +146,10 @@ class LaserMapping {
     ros::Subscriber sub_pcl_;
     ros::Subscriber sub_imu_;
     ros::Subscriber sub_imu_init_stationary_;
+    // IMU 使用独立回调队列/线程，避免耗时 LiDAR IEKF 阻塞 200 Hz 高频里程计。
+    // LiDAR 与控制类回调仍由主线程 spinOnce 串行处理，不并发访问 kf_/地图。
+    ros::CallbackQueue imu_callback_queue_;
+    std::unique_ptr<ros::AsyncSpinner> imu_spinner_;
     ros::Publisher pub_laser_cloud_world_;
     ros::Publisher pub_laser_cloud_body_;
     ros::Publisher pub_laser_cloud_effect_world_;
@@ -155,6 +159,8 @@ class LaserMapping {
     std::string tf_world_frame_;
 
     std::mutex mtx_buffer_;
+    // 严格串行化“进入停发状态”和最终发布/地图写入，消除 check-then-act 并发窗口。
+    std::mutex output_gate_mtx_;
     std::deque<double> time_buffer_;
     std::deque<PointCloudType::Ptr> lidar_buffer_;
     std::deque<sensor_msgs::Imu::ConstPtr> imu_buffer_;
@@ -162,12 +168,13 @@ class LaserMapping {
 
     /// options
     bool time_sync_en_ = false;
-    double timediff_lidar_wrt_imu_ = 0.0;
+    std::atomic<double> timediff_lidar_wrt_imu_{0.0};
     double last_timestamp_lidar_ = 0;
     double lidar_end_time_ = 0;
     double last_timestamp_imu_ = -1.0;
     double first_lidar_time_ = 0.0;
     bool lidar_pushed_ = false;
+    std::atomic<bool> sensor_time_fault_pending_{false};  // 故障线程等待输出门期间也立即阻止新操作
     std::atomic<bool> sensor_time_fault_{false};  // IMU/LiDAR 时间回跳后 sticky，重启节点才能清除
     std::size_t max_lidar_buffer_size_ = 20;
     std::size_t max_imu_buffer_size_ = 2000;
@@ -175,7 +182,6 @@ class LaserMapping {
 
     /// statistics and flags ///
     int scan_count_ = 0;
-    int publish_count_ = 0;
     bool flg_first_scan_ = true;
     bool flg_EKF_inited_ = false;
     int pcd_index_ = 0;
@@ -219,6 +225,7 @@ class LaserMapping {
         Eigen::Vector3d bg = Eigen::Vector3d::Zero();                // 陀螺零偏（LiDAR 更新时从 EKF 快照）
         Eigen::Vector3d ba = Eigen::Vector3d::Zero();                // 加计零偏快照
         Eigen::Vector3d grav = Eigen::Vector3d::Zero();              // EKF 重力（世界系），与 UndistortPcl 一致
+        double acc_scale = 1.0;                                     // LiDAR anchor 时快照，避免 IMU 线程访问 p_imu_
         Eigen::Matrix<double, 6, 6> pose_cov = Eigen::Matrix<double, 6, 6>::Identity();
         Eigen::Matrix<double, 6, 6> twist_cov = Eigen::Matrix<double, 6, 6>::Identity();
         double time = -1.0;                                          // 记录用时间戳
@@ -234,6 +241,7 @@ class LaserMapping {
 
     FastOdomState fast_state_;                    // 镜像状态，不修改 kf_ / state_point_
     std::mutex fast_state_mtx_;                  // 保护 fast_state_（预留多线程 spin；当前顺序 spin 亦无害）
+    std::uint64_t fast_state_generation_ = 0;    // anchor/失效代次；拒绝重锚后才到达发布门的旧快照
     double last_imu_integrate_time_ = -1.0;     // 上一 IMU 积分时刻，用于 dt；与 lidar_end 对齐防乱序
     double last_lidar_anchor_time_ = -1.0;      // 最近一次通过健康检查的 LiDAR iEKF anchor 时间
     double odom_imu_max_anchor_age_ = 0.2;      // 高频里程计允许脱离 LiDAR anchor 的最长时间（秒）
@@ -298,15 +306,15 @@ class LaserMapping {
     // ----- 双档发散标志 -----
     // soft_diverged_：仅 effect_feat_num 持续过低导致；状态未必被污染，可在点云恢复后清除。
     // hard_diverged_：NaN / vel 爆 / P 爆，状态已被破坏；sticky，必须重启节点。
-    bool soft_diverged_ = false;
-    bool hard_diverged_ = false;
+    std::atomic<bool> soft_diverged_{false};
+    std::atomic<bool> hard_diverged_{false};
 
     /// APEX：聚合判定 —— 任一档发散都视为 "当前不该发布"
-    bool IsDiverged() const { return soft_diverged_ || hard_diverged_; }
+    bool IsDiverged() const { return soft_diverged_.load() || hard_diverged_.load(); }
     /// APEX：统一主里程计、高频里程计与 anchor 的关断条件。
     /// 严格模式一旦锁定即强制停发，不再受 action=warn 影响。
     bool ShouldStopOutput() const {
-        return sensor_time_fault_.load() ||
+        return sensor_time_fault_pending_.load() || sensor_time_fault_.load() ||
                (divergence_check_en_ && IsDiverged() &&
                 (div_fail_stop_en_ || divergence_action_ == DivergenceAction::kStopPub));
     }

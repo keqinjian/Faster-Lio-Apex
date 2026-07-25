@@ -21,10 +21,22 @@ class Timer {
         TimerRecord() = default;
         TimerRecord(const std::string& name, double time_usage) {
             func_name_ = name;
-            time_usage_in_ms_.emplace_back(time_usage);
+            time_usage_in_ms_.reserve(kMaxRetainedSamples);
+            Add(time_usage);
         }
+        void Add(double time_usage) {
+            total_time_in_ms_ += time_usage;
+            ++total_calls_;
+            // 在线运行只保留有限原始样本，长期飞行不会因调试计时 vector 持续扩容。
+            if (time_usage_in_ms_.size() < kMaxRetainedSamples) {
+                time_usage_in_ms_.emplace_back(time_usage);
+            }
+        }
+        static constexpr std::size_t kMaxRetainedSamples = 4096;
         std::string func_name_;
         std::vector<double> time_usage_in_ms_;
+        double total_time_in_ms_ = 0.0;
+        std::size_t total_calls_ = 0;
     };
 
     /**
@@ -35,13 +47,13 @@ class Timer {
      */
     template <class F>
     static void Evaluate(F&& func, const std::string& func_name) {
-        auto t1 = std::chrono::high_resolution_clock::now();
+        auto t1 = std::chrono::steady_clock::now();
         std::forward<F>(func)();
-        auto t2 = std::chrono::high_resolution_clock::now();
+        auto t2 = std::chrono::steady_clock::now();
         auto time_used = std::chrono::duration_cast<std::chrono::duration<double>>(t2 - t1).count() * 1000;
 
         if (records_.find(func_name) != records_.end()) {
-            records_[func_name].time_usage_in_ms_.emplace_back(time_used);
+            records_[func_name].Add(time_used);
         } else {
             records_.insert({func_name, TimerRecord(func_name, time_used)});
         }
@@ -52,9 +64,9 @@ class Timer {
         LOG(INFO) << ">>> ===== Printing run time =====";
         for (const auto& r : records_) {
             LOG(INFO) << "> [ " << r.first << " ] average time usage: "
-                      << std::accumulate(r.second.time_usage_in_ms_.begin(), r.second.time_usage_in_ms_.end(), 0.0) /
-                             double(r.second.time_usage_in_ms_.size())
-                      << " ms , called times: " << r.second.time_usage_in_ms_.size();
+                      << r.second.total_time_in_ms_ / double(r.second.total_calls_)
+                      << " ms , called times: " << r.second.total_calls_
+                      << ", retained samples: " << r.second.time_usage_in_ms_.size();
         }
         LOG(INFO) << ">>> ===== Printing run time end =====";
     }
@@ -97,9 +109,8 @@ class Timer {
             return 0.0;
         }
 
-        auto r = records_[func_name];
-        return std::accumulate(r.time_usage_in_ms_.begin(), r.time_usage_in_ms_.end(), 0.0) /
-               double(r.time_usage_in_ms_.size());
+        const auto& r = records_[func_name];
+        return r.total_time_in_ms_ / double(r.total_calls_);
     }
 
     /// clean the records
